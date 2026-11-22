@@ -40,6 +40,11 @@ type Options struct {
 	Grace        time.Duration // how long a session keeps following after its last watcher (60 s)
 	Retry        time.Duration // how long to wait before asking FollowerFunc again for an unknown id (5 s)
 	Log          *slog.Logger
+	// Agents gives the subagent tracker of a session (S11); nil: no session has agents.
+	Agents AgentsFunc
+	// AgentPoll is how often a watched session's agents are polled, and so the most often one agent's
+	// update is sent (1 s).
+	AgentPoll time.Duration
 }
 
 type Hub struct {
@@ -48,6 +53,7 @@ type Hub struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+	watches  map[string]*agentWatch // by session id: subagents and workflow runs
 }
 
 type session struct {
@@ -87,7 +93,10 @@ func New(follower FollowerFunc, opts Options) *Hub {
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
-	return &Hub{opts: opts, follower: follower, sessions: map[string]*session{}}
+	if opts.AgentPoll <= 0 {
+		opts.AgentPoll = time.Second
+	}
+	return &Hub{opts: opts, follower: follower, sessions: map[string]*session{}, watches: map[string]*agentWatch{}}
 }
 
 func (h *Hub) get(id string) *session {
@@ -349,6 +358,11 @@ func (h *Hub) loop(ctx context.Context, s *session) {
 		if idle {
 			s.polling = false
 			s.stop()
+			// An agent's stream is forgotten with its buffer: it is rebuilt from the transcript, with the
+			// same ids, when someone watches it again (memory stays bounded by the watched agents).
+			if _, _, agent := SplitAgentKey(s.id); agent && h.sessions[s.id] == s {
+				delete(h.sessions, s.id)
+			}
 		}
 		h.mu.Unlock()
 		if idle {
@@ -390,6 +404,12 @@ func (h *Hub) Close() {
 		if s.polling {
 			s.polling = false
 			s.stop()
+		}
+	}
+	for _, w := range h.watches {
+		if w.polling {
+			w.polling = false
+			w.stop()
 		}
 	}
 }
