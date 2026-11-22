@@ -49,7 +49,13 @@ func TestRealTmux(t *testing.T) {
 	if err := tm.SendText(pane, "line one\nline two"); err != nil {
 		t.Fatal(err)
 	}
-	want := "say hi\nline one\nline two\n"
+	// tmux parses its arguments: a leading '-' must not be an option, a trailing ';' must stay.
+	for _, text := range []string{"- fix the failing test", "-tx", "run make;", `a\;`} {
+		if err := tm.SendText(pane, text); err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+	}
+	want := "say hi\nline one\nline two\n- fix the failing test\n-tx\nrun make;\na\\;\n"
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		b, _ := os.ReadFile(out)
 		got := strings.ReplaceAll(string(b), "\r", "")

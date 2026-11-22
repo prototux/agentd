@@ -50,10 +50,18 @@ type Options struct {
 	DefaultCwd  string        // new sessions without a cwd (even-terminal's config cwd; else home)
 	Sink        provider.Sink
 	Broker      *approval.Broker
-	Hooks       interface{ Hooked(id string) bool } // the hook receiver
+	Hooks       HookState // the hook receiver
 	Stop        *inject.StopQueue
 	Tmux        *inject.Tmux
 	Log         *slog.Logger
+}
+
+// HookState is what the hook receiver knows about terminal sessions.
+type HookState interface {
+	// Hooked: the session calls the global hooks (its permission requests reach the phone).
+	Hooked(id string) bool
+	// DialogOpen: the session may show a permission dialog in its terminal.
+	DialogOpen(id string) bool
 }
 
 type Adapter struct {

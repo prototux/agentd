@@ -63,6 +63,13 @@ type Receiver struct {
 
 	mu   sync.Mutex
 	seen map[string]time.Time // sessions that called a hook, until SessionEnd
+	// calls are the tool calls of a session between PreToolUse and PostToolUse (tool_use_id -> tool
+	// name and input), so a PermissionRequest, which carries no tool_use_id, can be matched to one.
+	calls map[string]map[string]string
+	// dialogs are the permission dialogs a session has open in its terminal, by tool_use_id ("" when
+	// the call could not be matched): from PermissionRequest to that call's PostToolUse, or to the end
+	// of the turn.
+	dialogs map[string]map[string]bool
 }
 
 // Hooked reports whether a session has called a hook since it started (its permission requests reach
@@ -74,17 +81,68 @@ func (rc *Receiver) Hooked(id string) bool {
 	return ok
 }
 
-func (rc *Receiver) mark(in Input) {
+// DialogOpen reports whether the session may show a permission dialog in its terminal: keys typed
+// into its pane would answer the dialog (Enter picks "Yes") instead of reaching the prompt.
+func (rc *Receiver) DialogOpen(id string) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return len(rc.dialogs[id]) > 0
+}
+
+// mark records a hook call: the session is hooked, and its open tool calls and dialogs change. It
+// returns the tool_use_id a PermissionRequest is about ("" when unknown).
+func (rc *Receiver) mark(in Input) string {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if rc.seen == nil {
-		rc.seen = map[string]time.Time{}
+		rc.seen, rc.calls, rc.dialogs = map[string]time.Time{}, map[string]map[string]string{}, map[string]map[string]bool{}
 	}
-	if in.Event == "SessionEnd" {
-		delete(rc.seen, in.SessionID)
-		return
+	id := in.SessionID
+	switch in.Event {
+	case "SessionEnd":
+		delete(rc.seen, id)
+		delete(rc.calls, id)
+		delete(rc.dialogs, id)
+		return ""
+	case "Stop", "UserPromptSubmit": // a turn ended or a new one starts: no dialog is open
+		delete(rc.calls, id)
+		delete(rc.dialogs, id)
+	case "PreToolUse":
+		if in.ToolUseID != "" {
+			if rc.calls[id] == nil {
+				rc.calls[id] = map[string]string{}
+			}
+			rc.calls[id][in.ToolUseID] = callKey(in.ToolName, in.ToolInput)
+		}
+	case "PostToolUse", "PostToolUseFailure":
+		delete(rc.calls[id], in.ToolUseID)
+		delete(rc.dialogs[id], in.ToolUseID)
+	case "PermissionRequest":
+		use := in.ToolUseID
+		if use == "" {
+			key := callKey(in.ToolName, in.ToolInput)
+			for u, k := range rc.calls[id] {
+				if k == key && !rc.dialogs[id][u] {
+					use = u
+					break
+				}
+			}
+		}
+		if rc.dialogs[id] == nil {
+			rc.dialogs[id] = map[string]bool{}
+		}
+		rc.dialogs[id][use] = true
+		rc.seen[id] = time.Now()
+		return use
 	}
-	rc.seen[in.SessionID] = time.Now()
+	rc.seen[id] = time.Now()
+	return ""
+}
+
+// callKey identifies a tool call by name and input (json.Marshal sorts map keys).
+func callKey(tool string, input map[string]any) string {
+	b, _ := json.Marshal(input)
+	return tool + "\x00" + string(b)
 }
 
 func (rc *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -115,9 +173,12 @@ func (rc *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeOutput(w, nil)
 		return
 	}
-	rc.mark(in)
+	use := rc.mark(in)
 	switch in.Event {
 	case "PermissionRequest":
+		if in.ToolUseID == "" {
+			in.ToolUseID = use // the matching PreToolUse's id: the app can tie the request to the tool
+		}
 		writeOutput(w, rc.permission(r.Context(), in))
 	case "Stop":
 		writeOutput(w, rc.stop(in))

@@ -355,3 +355,64 @@ func TestSecretAndRelay(t *testing.T) {
 		t.Fatal("world-readable secret accepted")
 	}
 }
+
+// A PermissionRequest (no tool_use_id) is matched to its PreToolUse: the phone sees the tool's id, and
+// the dialog counts as open until that call's PostToolUse or the end of the turn.
+func TestReceiverTracksDialogs(t *testing.T) {
+	rc, ts, s := receiver(t)
+	call := `"session_id":"term","tool_name":"Bash","tool_input":{"command":"rm -rf build"}`
+	post(t, ts, secret, `{"hook_event_name":"PreToolUse","tool_use_id":"toolu_1",`+call+`}`)
+	if rc.DialogOpen("term") {
+		t.Fatal("dialog open before the PermissionRequest")
+	}
+	done := make(chan string)
+	go func() {
+		_, b := post(t, ts, secret, `{"hook_event_name":"PermissionRequest",`+call+`}`)
+		done <- b
+	}()
+	for !rc.Broker.Pending("term") {
+		time.Sleep(time.Millisecond)
+	}
+	if !rc.DialogOpen("term") {
+		t.Fatal("dialog not open")
+	}
+	s.mu.Lock()
+	pr := s.msgs[0].(event.PermissionRequest)
+	s.mu.Unlock()
+	if pr.ToolUseID != "toolu_1" {
+		t.Fatalf("request id %q, want the PreToolUse id", pr.ToolUseID)
+	}
+	if err := rc.Broker.Permission("term", "toolu_1", approval.Allow); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if !rc.DialogOpen("term") {
+		t.Fatal("dialog closed before the tool ran")
+	}
+	post(t, ts, secret, `{"hook_event_name":"PostToolUse","tool_use_id":"toolu_1",`+call+`}`)
+	if rc.DialogOpen("term") {
+		t.Fatal("dialog still open after PostToolUse")
+	}
+
+	// An unmatched dialog stays open until the turn ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+Path, strings.NewReader(`{"hook_event_name":"PermissionRequest","session_id":"term","tool_name":"Write","tool_input":{}}`))
+		req.Header.Set(Header, secret)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	for !rc.Broker.Pending("term") {
+		time.Sleep(time.Millisecond)
+	}
+	cancel() // the user answered in the terminal: Claude Code drops the hook call
+	post(t, ts, secret, `{"hook_event_name":"PostToolUse","tool_use_id":"toolu_2",`+call+`}`)
+	if !rc.DialogOpen("term") {
+		t.Fatal("unmatched dialog closed by another call's PostToolUse")
+	}
+	post(t, ts, secret, `{"hook_event_name":"Stop","session_id":"term"}`)
+	if rc.DialogOpen("term") {
+		t.Fatal("dialog open after Stop")
+	}
+}

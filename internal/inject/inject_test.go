@@ -3,6 +3,7 @@ package inject
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,12 +14,13 @@ import (
 	"net.prototux/agentd/internal/procscan"
 )
 
-// fakeStat writes /proc/<pid>/stat with a parent pid.
-func fakeStat(t *testing.T, root string, pid, ppid int) {
+// fakeStat writes /proc/<pid>/stat with a parent pid, a process group, a controlling terminal and
+// that terminal's foreground group.
+func fakeStat(t *testing.T, root string, pid, ppid, pgrp int, tty uint64, fg int) {
 	t.Helper()
 	dir := filepath.Join(root, strconv.Itoa(pid))
 	os.MkdirAll(dir, 0o755)
-	stat := strconv.Itoa(pid) + " (x y) S " + strconv.Itoa(ppid) + " 1 1 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 555 1000 100\n"
+	stat := fmt.Sprintf("%d (x y) S %d %d %d %d %d 4194560 100 0 0 0 1 1 0 0 20 0 1 0 555 1000 100\n", pid, ppid, pgrp, pgrp, tty, fg)
 	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -29,12 +31,19 @@ type call struct {
 	args  []string
 }
 
+const (
+	pts1 = 136<<8 | 1 // /dev/pts/1, the pane's terminal
+	pts9 = 136<<8 | 9 // another terminal
+)
+
 func fakeTmux(t *testing.T, panes string) (*Tmux, *[]call) {
 	root := t.TempDir()
-	fakeStat(t, root, 300, 200) // claude under a shell
-	fakeStat(t, root, 200, 100) // the pane's shell
-	fakeStat(t, root, 100, 1)
-	fakeStat(t, root, 400, 1) // not in tmux
+	fakeStat(t, root, 300, 200, 300, pts1, 300) // claude under the pane's shell, in the foreground
+	fakeStat(t, root, 200, 100, 200, pts1, 300) // the pane's shell
+	fakeStat(t, root, 100, 1, 100, 0, -1)
+	fakeStat(t, root, 400, 1, 400, pts9, 400)   // not in tmux
+	fakeStat(t, root, 500, 200, 500, pts1, 200) // stopped (Ctrl-Z): the shell has the foreground
+	fakeStat(t, root, 600, 200, 600, pts9, 600) // in an xterm started from the pane's shell
 	var calls []call
 	tm := &Tmux{Proc: procscan.Scanner{Root: root}, Run: func(stdin []byte, args ...string) ([]byte, error) {
 		calls = append(calls, call{string(stdin), args})
@@ -42,14 +51,16 @@ func fakeTmux(t *testing.T, panes string) (*Tmux, *[]call) {
 			return []byte(panes), nil
 		}
 		return nil, nil
+	}, TTYDev: func(path string) (uint64, bool) {
+		return map[string]uint64{"/dev/pts/1": pts1, "/dev/pts/9": pts9}[path], path == "/dev/pts/1" || path == "/dev/pts/9"
 	}}
 	return tm, &calls
 }
 
 func TestPaneForAncestor(t *testing.T) {
-	tm, _ := fakeTmux(t, "%1\t200\tagentd-claude-ab12\t0\n%2\t999\twork\t1\n")
+	tm, _ := fakeTmux(t, "%1\t200\tagentd-claude-ab12\t0\t/dev/pts/1\n%2\t999\twork\t1\t/dev/pts/2\n")
 	p, ok := tm.PaneFor(300)
-	if !ok || p.ID != "%1" || p.Session != "agentd-claude-ab12" {
+	if !ok || p.ID != "%1" || p.Session != "agentd-claude-ab12" || p.TTY != "/dev/pts/1" {
 		t.Fatalf("%+v %v", p, ok)
 	}
 	if _, ok := tm.PaneFor(400); ok {
@@ -58,6 +69,12 @@ func TestPaneForAncestor(t *testing.T) {
 	if _, ok := tm.PaneFor(0); ok {
 		t.Fatal("pid 0 mapped")
 	}
+	if _, ok := tm.PaneFor(500); ok {
+		t.Fatal("stopped process mapped: keys would go to the shell")
+	}
+	if _, ok := tm.PaneFor(600); ok {
+		t.Fatal("process on another terminal mapped: keys would go to the pane's program")
+	}
 }
 
 func TestSendTextAndInterrupt(t *testing.T) {
@@ -65,7 +82,7 @@ func TestSendTextAndInterrupt(t *testing.T) {
 	if err := tm.SendText(Pane{ID: "%1", InMode: true}, "say hi\n"); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"send-keys -t %1 -X cancel", "send-keys -t %1 -l say hi", "send-keys -t %1 Enter"}
+	want := []string{"send-keys -t %1 -X cancel", "send-keys -t %1 -l -- say hi", "send-keys -t %1 Enter"}
 	check(t, *calls, want)
 
 	*calls = nil

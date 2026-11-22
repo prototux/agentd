@@ -50,6 +50,36 @@ func (s Scanner) Parent(pid int) int {
 	return ppid
 }
 
+// Terminal describes a process's controlling terminal (fields 5, 7 and 8 of /proc/<pid>/stat).
+type Terminal struct {
+	PGroup     int    // the process's group
+	TTY        uint64 // device number of the controlling terminal, 0 when none
+	Foreground int    // the terminal's foreground process group, -1 when none
+}
+
+// Terminal returns the terminal fields of a process, or ok=false when it does not exist.
+func (s Scanner) Terminal(pid int) (Terminal, bool) {
+	f, ok := s.stat(pid)
+	if !ok || len(f) < 6 {
+		return Terminal{}, false
+	}
+	pg, err1 := strconv.Atoi(f[2])
+	tty, err2 := strconv.ParseUint(f[4], 10, 64)
+	fg, err3 := strconv.Atoi(f[5])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return Terminal{}, false
+	}
+	return Terminal{PGroup: pg, TTY: tty, Foreground: fg}, true
+}
+
+// DevMajorMinor splits a Linux device number, as /proc/<pid>/stat's tty_nr and stat(2)'s st_rdev
+// encode it, into major and minor.
+func DevMajorMinor(dev uint64) (major, minor uint64) {
+	major = (dev>>8)&0xfff | (dev>>32)&^0xfff
+	minor = dev&0xff | (dev>>12)&^0xff
+	return major, minor
+}
+
 // StartTime returns field 22 of /proc/<pid>/stat, or ok=false when the process does not exist.
 func (s Scanner) StartTime(pid int) (string, bool) {
 	f, ok := s.stat(pid)

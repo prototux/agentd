@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"net.prototux/agentd/internal/ids"
@@ -26,6 +28,7 @@ type Pane struct {
 	PID     int    // the pane's first process
 	Session string // tmux session name
 	InMode  bool   // copy mode or another mode that would swallow keys
+	TTY     string // the pane's terminal, /dev/pts/N
 }
 
 // Tmux finds the pane a process runs in and types into it. It talks to the user's default tmux server.
@@ -35,6 +38,8 @@ type Tmux struct {
 	// Run runs tmux with args and optional stdin; tests replace it.
 	Run func(stdin []byte, args ...string) ([]byte, error)
 	TTL time.Duration // list-panes cache (1 s)
+	// TTYDev returns the device number of a terminal path; tests replace it (default: stat(2)).
+	TTYDev func(path string) (uint64, bool)
 
 	mu    sync.Mutex
 	at    time.Time
@@ -73,24 +78,27 @@ func (t *Tmux) Panes() []Pane {
 	if t.panes != nil && time.Since(t.at) < ttl {
 		return t.panes
 	}
-	out, err := t.run(nil, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_in_mode}")
+	out, err := t.run(nil, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_in_mode}\t#{pane_tty}")
 	panes := []Pane{}
 	if err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			f := strings.Split(line, "\t")
-			if len(f) != 4 {
+			if len(f) != 5 {
 				continue
 			}
 			pid, _ := strconv.Atoi(f[1])
-			panes = append(panes, Pane{ID: f[0], PID: pid, Session: f[2], InMode: f[3] == "1"})
+			panes = append(panes, Pane{ID: f[0], PID: pid, Session: f[2], InMode: f[3] == "1", TTY: f[4]})
 		}
 	}
 	t.panes, t.at = panes, time.Now()
 	return panes
 }
 
-// PaneFor finds the pane whose process is pid or one of its ancestors (the agent may run under a
-// shell in the pane).
+// PaneFor finds the pane the process pid reads its keys from: a pane whose process is pid or one of
+// its ancestors (the agent may run under a shell in the pane), and only while pid's controlling
+// terminal is that pane's terminal and pid's process group is its foreground group. Otherwise keys
+// would reach another program: a shell after Ctrl-Z, or whatever runs in the pane while the agent sits
+// in an xterm or a screen window started from it.
 func (t *Tmux) PaneFor(pid int) (Pane, bool) {
 	if pid <= 0 {
 		return Pane{}, false
@@ -107,13 +115,45 @@ func (t *Tmux) PaneFor(pid int) (Pane, bool) {
 	if proc.Root == "" {
 		proc = procscan.Default
 	}
+	agent := pid
 	for i := 0; pid > 1 && i < 64; i++ {
 		if p, ok := byPID[pid]; ok {
-			return p, true
+			return p, t.owns(proc, agent, p)
 		}
 		pid = proc.Parent(pid)
 	}
 	return Pane{}, false
+}
+
+// owns reports whether pid is in the foreground of the pane's terminal.
+func (t *Tmux) owns(proc procscan.Scanner, pid int, p Pane) bool {
+	term, ok := proc.Terminal(pid)
+	if !ok || term.TTY == 0 || term.PGroup != term.Foreground || p.TTY == "" {
+		return false
+	}
+	devOf := t.TTYDev
+	if devOf == nil {
+		devOf = statDev
+	}
+	dev, ok := devOf(p.TTY)
+	if !ok {
+		return false
+	}
+	aMaj, aMin := procscan.DevMajorMinor(term.TTY)
+	pMaj, pMin := procscan.DevMajorMinor(dev)
+	return aMaj == pMaj && aMin == pMin
+}
+
+func statDev(path string) (uint64, bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || fi.Mode()&os.ModeCharDevice == 0 {
+		return 0, false
+	}
+	return uint64(st.Rdev), true
 }
 
 // SendText types text into a pane and presses Enter. One line goes as literal keys (verified with
@@ -136,13 +176,23 @@ func (t *Tmux) SendText(p Pane, text string) error {
 		if _, err := t.run(nil, "paste-buffer", "-d", "-p", "-b", buf, "-t", p.ID); err != nil {
 			return err
 		}
-	} else if _, err := t.run(nil, "send-keys", "-t", p.ID, "-l", text); err != nil {
+	} else if _, err := t.run(nil, "send-keys", "-t", p.ID, "-l", "--", literal(text)); err != nil {
 		return err
 	}
 	// Enter as its own key press: sent with the text, the TUI can take it as part of a paste.
 	time.Sleep(50 * time.Millisecond)
 	_, err := t.run(nil, "send-keys", "-t", p.ID, "Enter")
 	return err
+}
+
+// literal protects an argument from tmux's own command parsing: "--" (in SendText) ends the options,
+// so text starting with '-' is not taken for a flag, and a trailing ';' would end the command, so it is
+// escaped as "\;" (tmux types it as ';').
+func literal(text string) string {
+	if strings.HasSuffix(text, ";") {
+		return text[:len(text)-1] + `\;`
+	}
+	return text
 }
 
 // Interrupt presses Escape in the pane (Claude Code and pi stop the running turn).

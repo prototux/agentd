@@ -31,7 +31,8 @@ func TestMain(m *testing.M) {
 
 type hooked map[string]bool
 
-func (h hooked) Hooked(id string) bool { return h[id] }
+func (h hooked) Hooked(id string) bool     { return h[id] }
+func (h hooked) DialogOpen(id string) bool { return h[id+"/dialog"] }
 
 // hostedAdapter is an adapter whose "claude" is this test binary running the fake, wired to a real hub.
 func hostedAdapter(t *testing.T, opts Options) (*Adapter, *hub.Hub, string) {
@@ -302,13 +303,19 @@ func TestTerminalDelivery(t *testing.T) {
 	}()
 
 	var calls []string
-	tm := &inject.Tmux{Run: func(_ []byte, args ...string) ([]byte, error) {
-		if args[0] == "list-panes" {
-			return []byte("%7\t" + strconv.Itoa(os.Getpid()) + "\tagentd-claude-x\t0\n"), nil
-		}
-		calls = append(calls, strings.Join(args, " "))
-		return nil, nil
-	}}
+	// The registered process (this test) runs in the foreground of pane %7's terminal.
+	proc := t.TempDir()
+	pid := strconv.Itoa(os.Getpid())
+	os.MkdirAll(filepath.Join(proc, pid), 0o755)
+	os.WriteFile(filepath.Join(proc, pid, "stat"), []byte(pid+" (claude) S 1 "+pid+" "+pid+" 34817 "+pid+" 0\n"), 0o644)
+	tm := &inject.Tmux{Proc: procscan.Scanner{Root: proc}, TTYDev: func(string) (uint64, bool) { return 34817, true },
+		Run: func(_ []byte, args ...string) ([]byte, error) {
+			if args[0] == "list-panes" {
+				return []byte("%7\t" + pid + "\tagentd-claude-x\t0\t/dev/pts/1\n"), nil
+			}
+			calls = append(calls, strings.Join(args, " "))
+			return nil, nil
+		}}
 	stop := &inject.StopQueue{}
 	hk := hooked{"term": true}
 	a, h, _ := hostedAdapter(t, Options{Tmux: tm, Stop: stop, Hooks: hk})
@@ -321,11 +328,33 @@ func TestTerminalDelivery(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "hello", SessionID: "term"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(calls) != 2 || calls[0] != "send-keys -t %7 -l hello" || calls[1] != "send-keys -t %7 Enter" {
+	if len(calls) != 2 || calls[0] != "send-keys -t %7 -l -- hello" || calls[1] != "send-keys -t %7 Enter" {
 		t.Fatalf("tmux calls %v", calls)
 	}
 	if err := a.Interrupt(ctx, "term"); err != nil || calls[2] != "send-keys -t %7 Escape" {
 		t.Fatalf("interrupt %v %v", err, calls)
+	}
+
+	// Never typed while a dialog may be open: the hooks saw one, or a PermissionRequest waits.
+	hk["term/dialog"] = true
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "2 more things", SessionID: "term"}); err == nil {
+		t.Fatal("typed while the hooks report an open dialog")
+	}
+	delete(hk, "term/dialog")
+	askCtx, cancelAsk := context.WithCancel(ctx)
+	go a.opts.Broker.Ask(askCtx, approval.Request{SessionID: "term", ToolName: "Bash"})
+	for !a.opts.Broker.Pending("term") {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "2 more things", SessionID: "term"}); err == nil {
+		t.Fatal("typed while a permission request is pending")
+	}
+	cancelAsk()
+	for a.opts.Broker.Pending("term") {
+		time.Sleep(time.Millisecond)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("keys sent while unsafe: %v", calls)
 	}
 
 	// Asked for by name: the inbox, then the Stop hook.

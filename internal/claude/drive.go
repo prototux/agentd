@@ -215,9 +215,8 @@ func (a *Adapter) deliver(ctx context.Context, s provider.Session, req provider.
 	}
 	switch method {
 	case provider.DriveTmux:
-		if s.Status == event.SessionAwaiting {
-			// Keys would answer the open dialog instead of reaching the prompt.
-			return provider.ConflictError("Session is waiting for an answer in the terminal")
+		if err := a.tmuxSafe(s); err != nil {
+			return err
 		}
 		p, _ := a.pane(s)
 		return a.opts.Tmux.SendText(p, req.Text)
@@ -235,6 +234,31 @@ func (a *Adapter) deliver(ctx context.Context, s provider.Session, req provider.
 		return nil
 	}
 	return provider.ErrSessionLive
+}
+
+// tmuxSafe refuses to type into a pane that may show a permission or question dialog: the text would
+// answer it (a leading digit picks an option, Enter confirms the highlighted "Yes"). Every source that
+// can know says no dialog is open: the broker (a PermissionRequest hook waits), the hook receiver (a
+// dialog opened and its tool call has not finished), and the registry read now, not from the cache.
+// A session that neither the registry nor the hooks report on cannot show its state, so it is refused
+// too. A dialog opening between these checks and the keys is a race that remains.
+func (a *Adapter) tmuxSafe(s provider.Session) error {
+	waiting := provider.ConflictError("Session is waiting for an answer in the terminal")
+	if a.opts.Broker != nil && a.opts.Broker.Pending(s.ID) {
+		return waiting
+	}
+	hooked := a.opts.Hooks != nil && a.opts.Hooks.Hooked(s.ID)
+	if hooked && a.opts.Hooks.DialogOpen(s.ID) {
+		return waiting
+	}
+	e, registered := a.reg.fresh(s.ID)
+	switch {
+	case registered && e.State() == event.SessionAwaiting:
+		return waiting
+	case !registered && !hooked:
+		return provider.ConflictError("Session state is unknown (no registry entry, no hooks): typing could answer a dialog")
+	}
+	return nil
 }
 
 func (a *Adapter) Interrupt(ctx context.Context, id string) error {

@@ -89,3 +89,12 @@ func (r *registry) get(id string) (RegEntry, bool) {
 	e, ok := entries[id]
 	return e, ok
 }
+
+// fresh reads a session's entry now, bypassing the cache: for decisions that a 500 ms old status
+// must not make (typing into a pane that may show a dialog).
+func (r *registry) fresh(id string) (RegEntry, bool) {
+	r.mu.Lock()
+	r.entries = nil
+	r.mu.Unlock()
+	return r.get(id)
+}
