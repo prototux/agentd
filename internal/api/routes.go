@@ -169,7 +169,8 @@ func (s *Server) prompt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Missing 'text' field")
 		return
 	}
-	req := provider.PromptRequest{Text: text, SessionID: b.str("sessionId"), Cwd: b.str("cwd"), Force: b.flag("force"), Fork: b.flag("fork")}
+	req := provider.PromptRequest{Text: text, SessionID: b.str("sessionId"), Cwd: b.str("cwd"), Force: b.flag("force"), Fork: b.flag("fork"),
+		Model: b.str("model"), Drive: b.str("drive")}
 	var a provider.Adapter
 	if req.SessionID != "" {
 		var ok bool

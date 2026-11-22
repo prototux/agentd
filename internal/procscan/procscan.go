@@ -26,20 +26,35 @@ type Scanner struct{ Root string }
 // Default scans the real /proc.
 var Default = Scanner{Root: "/proc"}
 
-// StartTime returns field 22 of /proc/<pid>/stat, or ok=false when the process does not exist.
-func (s Scanner) StartTime(pid int) (string, bool) {
+// stat returns the fields of /proc/<pid>/stat after the command name, so f[0] is field 3 (state).
+func (s Scanner) stat(pid int) ([]string, bool) {
 	b, err := os.ReadFile(filepath.Join(s.Root, strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	// comm (field 2) is in parentheses and may contain spaces: count fields after the last ')'.
 	i := bytes.LastIndexByte(b, ')')
 	if i < 0 {
-		return "", false
+		return nil, false
 	}
-	f := strings.Fields(string(b[i+1:]))
+	return strings.Fields(string(b[i+1:])), true
+}
+
+// Parent returns the parent pid (field 4 of /proc/<pid>/stat), or 0.
+func (s Scanner) Parent(pid int) int {
+	f, ok := s.stat(pid)
+	if !ok || len(f) < 2 {
+		return 0
+	}
+	ppid, _ := strconv.Atoi(f[1])
+	return ppid
+}
+
+// StartTime returns field 22 of /proc/<pid>/stat, or ok=false when the process does not exist.
+func (s Scanner) StartTime(pid int) (string, bool) {
+	f, ok := s.stat(pid)
 	// After ')' come field 3 (state) onwards, so field 22 is f[19].
-	if len(f) < 20 {
+	if !ok || len(f) < 20 {
 		return "", false
 	}
 	return f[19], true

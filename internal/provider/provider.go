@@ -85,12 +85,28 @@ type PromptRequest struct {
 	Text      string
 	SessionID string
 	Cwd       string
-	Force     bool
-	Fork      bool
+	// Force hosts a session even though a terminal runs it (two processes on one transcript: the owner
+	// asked for it). Fork hosts a copy under a new id and leaves the original alone.
+	Force bool
+	Fork  bool
+	// Model is passed to a newly started process (agentd extension; empty = the agent's default).
+	Model string
+	// Drive asks for one terminal delivery method (tmux, inbox, stophook) instead of the best one
+	// (agentd extension).
+	Drive string
 }
 
-// Adapter is one coding agent. Methods that drive a session return ErrNotImplemented until the agent
-// supports it.
+// Sink receives the messages that do not come from a Follower: hosted processes and hook calls
+// publish what they see as it happens. The hub implements it.
+type Sink interface {
+	Publish(id string, msgs ...event.Message)
+	// Touch starts following a session and loads its backlog before it returns, so messages published
+	// afterwards come after the history.
+	Touch(ctx context.Context, id string)
+}
+
+// Adapter is one coding agent. Methods that drive a session return ErrNotImplemented when the agent
+// cannot do it at all.
 type Adapter interface {
 	// Name is the canonical provider name ("claude", "pi").
 	Name() string
@@ -125,6 +141,18 @@ var (
 	// ErrSessionLive refuses to drive a session that a terminal owns: driving it would fork it.
 	ErrSessionLive = errors.New("Session is running in a terminal and cannot be driven")
 )
+
+// RequestError is a driving call that cannot apply to the session as it is (nothing pending, a
+// decision that was not offered): 400 with its text.
+type RequestError string
+
+func (e RequestError) Error() string { return string(e) }
+
+// ConflictError refuses to drive a live session in a way it does not support: 409 with code
+// session_live, like ErrSessionLive.
+type ConflictError string
+
+func (e ConflictError) Error() string { return string(e) }
 
 // UnsupportedError is returned for a provider name the API accepts but agentd cannot serve yet.
 type UnsupportedError struct{ Name string }

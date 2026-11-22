@@ -1,0 +1,165 @@
+package approval
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"testing"
+	"time"
+
+	"net.prototux/agentd/internal/event"
+)
+
+type sink struct {
+	mu   sync.Mutex
+	msgs []event.Message
+}
+
+func (s *sink) Publish(_ string, m ...event.Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.msgs = append(s.msgs, m...)
+}
+func (s *sink) Touch(context.Context, string) {}
+
+func (s *sink) types() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, m := range s.msgs {
+		out = append(out, m.Type())
+	}
+	return out
+}
+
+// waitPending waits until the broker holds a request for the session.
+func waitPending(t *testing.T, b *Broker, id string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); !b.Pending(id); {
+		if time.Now().After(deadline) {
+			t.Fatal("request never became pending")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPermissionRoundTrip(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	req := Request{SessionID: "s1", ToolName: "Bash", ToolUseID: "t1", Input: map[string]any{"command": "touch b.txt"},
+		Suggestions: json.RawMessage(`[{"type":"addRules"}]`)}
+	done := make(chan Answer)
+	go func() {
+		a, ok := b.Ask(context.Background(), req)
+		if !ok {
+			t.Error("not answered")
+		}
+		done <- a
+	}()
+	waitPending(t, b, "s1")
+	if err := b.Permission("s1", "maybe"); err == nil || err.Error() != `Decision "maybe" was not offered` {
+		t.Fatalf("bad decision: %v", err)
+	}
+	if err := b.Permission("other", Allow); err == nil || err.Error() != "No permission pending" {
+		t.Fatalf("other session: %v", err)
+	}
+	if err := b.Question("s1", map[string]string{"": "x"}); err == nil || err.Error() != "No question pending" {
+		t.Fatalf("question: %v", err)
+	}
+	if err := b.Permission("s1", AllowAlways); err != nil {
+		t.Fatal(err)
+	}
+	if a := <-done; a.Decision != AllowAlways || !a.Allowed() {
+		t.Fatalf("answer %+v", a)
+	}
+	got := s.types()
+	if len(got) != 2 || got[0] != "permission_request" || got[1] != "permission_result" {
+		t.Fatalf("published %v", got)
+	}
+	pr := s.msgs[0].(event.PermissionRequest)
+	if pr.Detail != "touch b.txt" || len(pr.Options) != 3 || pr.Options[1].Key != AllowAlways || pr.Description != "touch b.txt" {
+		t.Fatalf("request %+v", pr)
+	}
+	if res := s.msgs[1].(event.PermissionResult); res.Decision != "always" {
+		t.Fatalf("result %+v", res)
+	}
+	if b.Pending("s1") {
+		t.Fatal("still pending")
+	}
+}
+
+func TestNoAlwaysWithoutSuggestions(t *testing.T) {
+	opts := Options(Request{ToolName: "Bash"})
+	if len(opts) != 2 || opts[0].Key != Allow || opts[1].Key != Deny {
+		t.Fatalf("%+v", opts)
+	}
+}
+
+func TestTimeoutPublishesNote(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, ok := b.Ask(ctx, Request{SessionID: "s", ToolName: "Bash", Note: "Answer in the terminal"}); ok {
+		t.Fatal("answered")
+	}
+	if got := s.types(); len(got) != 2 || got[1] != "notification" {
+		t.Fatalf("%v", got)
+	}
+	if b.Pending("s") {
+		t.Fatal("left pending")
+	}
+	if err := b.Permission("s", Allow); err == nil {
+		t.Fatal("late answer accepted")
+	}
+}
+
+func TestQuestionKeys(t *testing.T) {
+	qs := []event.Question{{Question: "Tea or coffee?", Header: "Beverage"}, {Question: "Sugar?"}}
+	for _, tc := range []struct {
+		in   map[string]string
+		want map[string]string
+	}{
+		{map[string]string{"Tea or coffee?": "Tea", "Sugar?": "No"}, map[string]string{"Tea or coffee?": "Tea", "Sugar?": "No"}},
+		{map[string]string{"Beverage": "Coffee", "1": "Yes"}, map[string]string{"Tea or coffee?": "Coffee", "Sugar?": "Yes"}},
+		{map[string]string{"": "Tea"}, map[string]string{"Tea or coffee?": "Tea", "Sugar?": "Tea"}},
+	} {
+		got, err := Resolve(qs, tc.in)
+		if err != nil || len(got) != len(tc.want) || got["Tea or coffee?"] != tc.want["Tea or coffee?"] || got["Sugar?"] != tc.want["Sugar?"] {
+			t.Errorf("%v: %v %v", tc.in, got, err)
+		}
+	}
+	if _, err := Resolve(qs, map[string]string{"Beverage": "Tea"}); err == nil {
+		t.Error("missing answer accepted")
+	}
+
+	s := &sink{}
+	b := NewBroker(s)
+	done := make(chan Answer)
+	go func() {
+		a, _ := b.Ask(context.Background(), Request{SessionID: "q", Kind: Question, ToolName: "AskUserQuestion", Questions: qs[:1], ToolUseID: "t"})
+		done <- a
+	}()
+	waitPending(t, b, "q")
+	if err := b.Permission("q", Allow); err == nil {
+		t.Fatal("permission answered a question")
+	}
+	if err := b.Question("q", map[string]string{"": "Coffee"}); err != nil {
+		t.Fatal(err)
+	}
+	if a := <-done; a.Answers["Tea or coffee?"] != "Coffee" {
+		t.Fatalf("%+v", a)
+	}
+	if got := s.types(); got[0] != "user_question" || got[1] != "question_answer" {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestQuestionsDecode(t *testing.T) {
+	var input map[string]any
+	_ = json.Unmarshal([]byte(`{"questions":[{"question":"Tea or coffee?","header":"Beverage","options":[{"label":"Tea","description":"Tea"}],"multiSelect":false}]}`), &input)
+	qs := Questions(input)
+	if len(qs) != 1 || qs[0].Header != "Beverage" || qs[0].Options[0].Label != "Tea" {
+		t.Fatalf("%+v", qs)
+	}
+}
