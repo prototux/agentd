@@ -9,6 +9,7 @@
 package hooks
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,9 @@ type Input struct {
 	Suggestions    json.RawMessage `json:"permission_suggestions"`
 	StopHookActive bool            `json:"stop_hook_active"`
 	Reason         string          `json:"reason"`
+	// AgentID and AgentType are set when the hook fires inside a subagent (S11).
+	AgentID   string `json:"agent_id"`
+	AgentType string `json:"agent_type"`
 }
 
 // Receiver answers the relay. It accepts loopback connections that carry the secret only.
@@ -58,8 +62,11 @@ type Receiver struct {
 	// Hosted reports sessions agentd runs itself: their permission host (stdio) asks the phone, so the
 	// global hook stays out of the way.
 	Hosted func(id string) bool
-	Wait   time.Duration
-	Log    *slog.Logger
+	// AgentLabel names a session's subagent for the phone (its description); nil or "" falls back to
+	// the hook's agent_type.
+	AgentLabel func(sessionID, agentID string) string
+	Wait       time.Duration
+	Log        *slog.Logger
 
 	nonces nonces
 
@@ -230,6 +237,13 @@ func (rc *Receiver) permission(ctx context.Context, in Input) any {
 	req := approval.Request{
 		SessionID: in.SessionID, Provider: "claude", ToolName: in.ToolName, ToolUseID: in.ToolUseID,
 		Input: in.ToolInput, Suggestions: in.Suggestions, Note: "Not answered from the phone: answer in the terminal",
+		AgentID: in.AgentID,
+	}
+	if in.AgentID != "" {
+		if rc.AgentLabel != nil {
+			req.AgentLabel = rc.AgentLabel(in.SessionID, in.AgentID)
+		}
+		req.AgentLabel = cmp.Or(req.AgentLabel, in.AgentType)
 	}
 	if in.ToolName == "AskUserQuestion" {
 		req.Kind, req.Questions = approval.Question, approval.Questions(in.ToolInput)

@@ -512,3 +512,36 @@ func TestSettingsKeepOwnerTextAndSymlink(t *testing.T) {
 		t.Fatalf("after uninstall:\n%s\nwant:\n%s", b, owner)
 	}
 }
+
+// A hook call from inside a subagent names it (S11): the phone shows which agent asks.
+func TestReceiverNamesSubagent(t *testing.T) {
+	rc, ts, s := receiver(t)
+	rc.AgentLabel = func(sid, aid string) string {
+		if sid == "term" && aid == "a01" {
+			return "review step"
+		}
+		return ""
+	}
+	for _, c := range []struct{ body, id, label string }{
+		{`"agent_id":"a01","agent_type":"workflow-subagent"`, "a01", "review step"},
+		{`"agent_id":"a02","agent_type":"Explore"`, "a02", "Explore"}, // no meta file: the type
+		{`"tool_use_id":"toolu_main"`, "", ""},                         // the main conversation
+	} {
+		done := make(chan string, 1)
+		go func() {
+			_, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"},`+c.body+`}`)
+			done <- b
+		}()
+		for !rc.Broker.Pending("term") {
+			time.Sleep(time.Millisecond)
+		}
+		s.mu.Lock()
+		pr := s.msgs[len(s.msgs)-1].(event.PermissionRequest)
+		s.mu.Unlock()
+		if pr.AgentID != c.id || pr.AgentLabel != c.label {
+			t.Fatalf("%s: %+v", c.body, pr)
+		}
+		rc.Broker.Permission("term", pr.ToolUseID, approval.Allow)
+		<-done
+	}
+}

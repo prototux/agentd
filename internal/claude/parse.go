@@ -41,6 +41,8 @@ type message struct {
 	Model   string          `json:"model"`
 	Content json.RawMessage `json:"content"`
 	Usage   *usage          `json:"usage"`
+	// StopReason is end_turn on a final answer (subagent transcripts have no turn_duration record).
+	StopReason string `json:"stop_reason"`
 }
 
 type usage struct {
@@ -104,6 +106,9 @@ type Parser struct {
 	// StreamText leaves assistant text to the caller: a hosted process streams it token by token, and
 	// its assistant records only repeat it.
 	StreamText bool
+	// Sidechain parses a subagent transcript, whose records are all sidechain records (the main
+	// transcript's parser skips them).
+	Sidechain bool
 
 	inTurn    bool
 	turnStart time.Time
@@ -150,7 +155,7 @@ func (p *Parser) tokens() (in, out int64) {
 // Feed parses one transcript line.
 func (p *Parser) Feed(line []byte) []event.Message {
 	var r record
-	if json.Unmarshal(line, &r) != nil || r.IsSidechain {
+	if json.Unmarshal(line, &r) != nil || r.IsSidechain != p.Sidechain {
 		return nil
 	}
 	switch r.Type {

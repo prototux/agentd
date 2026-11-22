@@ -1,0 +1,4 @@
+{"type":"launched"}
+{"type":"started","key":"v2:live0","agentId":"a0000000000000004","label":"live build","phase":"Build"}
+{"type":"result","key":"v2:live0","agentId":"a0000000000000004","result":{"summary":"Anonymised result."}}
+{"type":"started","key":"v2:live1","agentId":"a0000000000000005","label":"live review","phase":"Review"}

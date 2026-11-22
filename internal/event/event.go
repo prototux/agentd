@@ -83,6 +83,10 @@ type PermissionRequest struct {
 	ToolUseID   string   `json:"toolUseId"`
 	Options     []Option `json:"options"`
 	Suggestions any      `json:"suggestions,omitempty"`
+	// AgentID and AgentLabel name the subagent that asks (agentd extension, S11); empty for the main
+	// conversation.
+	AgentID    string `json:"agentId,omitempty"`
+	AgentLabel string `json:"agentLabel,omitempty"`
 }
 
 type PermissionResult struct {
@@ -108,8 +112,10 @@ type Question struct {
 }
 
 type UserQuestion struct {
-	Questions []Question `json:"questions"`
-	ToolUseID string     `json:"toolUseId"`
+	Questions  []Question `json:"questions"`
+	ToolUseID  string     `json:"toolUseId"`
+	AgentID    string     `json:"agentId,omitempty"`
+	AgentLabel string     `json:"agentLabel,omitempty"`
 }
 
 type QuestionAnswer struct {
@@ -161,6 +167,8 @@ func (Notification) Type() string      { return "notification" }
 func (RunningStats) Type() string      { return "running_stats" }
 func (Result) Type() string            { return "result" }
 func (Error) Type() string             { return "error" }
+func (AgentUpdate) Type() string       { return "agent_update" }
+func (WorkflowUpdate) Type() string    { return "workflow_update" }
 
 // Encode returns the wire JSON of m: {"type":...,<fields>}, or {"id":n,"type":...,<fields>} when id > 0
 // (the /messages form; on SSE the id travels in the "id:" line instead).

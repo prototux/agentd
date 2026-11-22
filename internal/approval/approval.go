@@ -69,6 +69,9 @@ type Request struct {
 	Questions []event.Question
 	// Note is the notification published when the request ends without an answer from the phone.
 	Note string
+	// AgentID and AgentLabel name the subagent that asks, when the request comes from one (S11).
+	AgentID    string
+	AgentLabel string
 	// Timeout ends the request when the phone has not answered in this long (0: never): Ask then
 	// returns ok false with Decision Expired, and the asker denies the call (S8, hosted sessions).
 	Timeout time.Duration
@@ -356,11 +359,11 @@ func (b *Broker) Pending(id string) bool {
 
 func requestMessage(r Request) event.Message {
 	if r.Kind == Question {
-		return event.UserQuestion{Questions: r.Questions, ToolUseID: r.ToolUseID}
+		return event.UserQuestion{Questions: r.Questions, ToolUseID: r.ToolUseID, AgentID: r.AgentID, AgentLabel: r.AgentLabel}
 	}
 	m := event.PermissionRequest{
 		ToolName: r.ToolName, Description: r.Description, Detail: Detail(r.ToolName, r.Input),
-		ToolUseID: r.ToolUseID, Options: Options(r),
+		ToolUseID: r.ToolUseID, Options: Options(r), AgentID: r.AgentID, AgentLabel: r.AgentLabel,
 	}
 	if m.Description == "" {
 		m.Description = event.Summarize(r.ToolName, r.Input)

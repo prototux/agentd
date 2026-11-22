@@ -79,6 +79,7 @@ type hosted struct {
 	sawText  bool           // a text block was streamed since the last tool call (next one gets a separator)
 	lastCost *float64       // total_cost_usd of the previous result (cumulative per process)
 	idle     *time.Timer
+	subTools map[string]string // subagent tool call -> its parent tool call (S11), bounded
 }
 
 func (a *Adapter) hostedSession(id string) (*hosted, bool) {
@@ -450,6 +451,8 @@ func (h *hosted) handle(line []byte) {
 			msgs := h.parser.Feed(line)
 			h.mu.Unlock()
 			h.publish(msgs...)
+		} else {
+			h.subagentTools(line, *ev.ParentToolUseID)
 		}
 	case "user":
 		if !sub {
@@ -615,6 +618,7 @@ func (h *hosted) armIdle() {
 
 type canUseTool struct {
 	Subtype     string          `json:"subtype"`
+	AgentID     string          `json:"agent_id"` // when Claude Code sends it (newer versions)
 	ToolName    string          `json:"tool_name"`
 	Input       map[string]any  `json:"input"`
 	ToolUseID   string          `json:"tool_use_id"`
@@ -664,6 +668,7 @@ func (h *hosted) permission(ctx context.Context, reqID string, req canUseTool) {
 		Input: req.Input, Description: req.Description, Suggestions: req.Suggestions,
 		Note: "Answered elsewhere (a hook, or the turn ended)", Timeout: h.a.opts.ApprovalTimeout,
 	}
+	ar.AgentID, ar.AgentLabel = h.requestAgent(req)
 	if req.ToolName == "AskUserQuestion" {
 		ar.Kind, ar.Questions = approval.Question, approval.Questions(req.Input)
 	}
@@ -674,6 +679,50 @@ func (h *hosted) permission(ctx context.Context, reqID string, req canUseTool) {
 	case ok:
 		_ = h.answer(reqID, PermissionResponse(ar, ans))
 	}
+}
+
+// maxSubTools bounds the subagent tool calls a hosted process remembers.
+const maxSubTools = 4096
+
+// subagentTools remembers which parent tool call (the Agent tool's) each subagent tool call belongs
+// to: a can_use_tool request names only the tool call it asks for.
+func (h *hosted) subagentTools(line []byte, parent string) {
+	var r struct {
+		Message *message `json:"message"`
+	}
+	if json.Unmarshal(line, &r) != nil || r.Message == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, b := range r.Message.blocks() {
+		if b.Type != "tool_use" || b.ID == "" {
+			continue
+		}
+		if h.subTools == nil || len(h.subTools) >= maxSubTools {
+			h.subTools = map[string]string{}
+		}
+		h.subTools[b.ID] = parent
+	}
+}
+
+// requestAgent names the subagent a permission request comes from: Claude Code's agent_id when it
+// sends one, else the agent whose meta file names the parent tool call of the requested one.
+func (h *hosted) requestAgent(req canUseTool) (id, label string) {
+	sid := h.sessionID()
+	if req.AgentID != "" {
+		return req.AgentID, h.a.AgentLabel(sid, req.AgentID)
+	}
+	h.mu.Lock()
+	parent := h.subTools[req.ToolUseID]
+	h.mu.Unlock()
+	if parent == "" {
+		return "", ""
+	}
+	if id, label = h.a.agentForToolUse(sid, parent); id != "" {
+		return id, label
+	}
+	return "", "subagent" // a subagent's, before its meta file appeared
 }
 
 // PermissionResponse is the can_use_tool answer for a phone decision.

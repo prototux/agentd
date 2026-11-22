@@ -1,0 +1,5 @@
+{"type":"launched"}
+{"type":"started","key":"v2:fixture0","agentId":"a0000000000000002","label":"build step","phase":"Build"}
+{"type":"result","key":"v2:fixture0","agentId":"a0000000000000002","result":{"summary":"Anonymised result."}}
+{"type":"started","key":"v2:fixture1","agentId":"a0000000000000003","label":"review step","phase":"Review"}
+{"type":"result","key":"v2:fixture1","agentId":"a0000000000000003","result":{"summary":"Anonymised result."}}

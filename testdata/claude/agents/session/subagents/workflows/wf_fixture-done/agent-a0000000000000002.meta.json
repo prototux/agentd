@@ -1,0 +1,1 @@
+{"agentType":"workflow-subagent","description":"build step","workflowPhase":"Build","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":false}
