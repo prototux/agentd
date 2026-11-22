@@ -245,8 +245,8 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 			}
 			s.Mode, s.Interface = ModeInterface, et.Network.Name
 		case "expose":
-			// No tunnels in agentd (design: Security). Serve locally; a reverse proxy can publish it.
-			s.Mode = ModeLoopback
+			// No tunnels in agentd (design: Security; owner decision S10): refuse rather than guess a binding.
+			return Settings{}, fmt.Errorf("%s: network mode expose (public tunnel) is not supported by agentd; use lan, tailscale or interface, or --listen", *cfgPath)
 		default:
 			return Settings{}, fmt.Errorf("%s: unknown network mode %q", *cfgPath, et.Network.Mode)
 		}

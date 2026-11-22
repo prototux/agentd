@@ -54,6 +54,14 @@ func TestErrors(t *testing.T) {
 	if _, err := Parse([]string{"--config", empty}, env(nil), io.Discard); err == nil || !strings.Contains(err.Error(), "no token") {
 		t.Fatalf("token: %v", err)
 	}
+	// S10: a public tunnel in the even-terminal config refuses to start; an explicit binding flag still works.
+	expose := writeConfig(t, `{"version":1,"token":"`+tok+`","network":{"mode":"expose","provider":"pinggy"}}`)
+	if _, err := Parse([]string{"--config", expose}, env(nil), io.Discard); err == nil || !strings.Contains(err.Error(), "expose") {
+		t.Fatalf("expose: %v", err)
+	}
+	if s, err := Parse([]string{"--config", expose, "--loopback"}, env(nil), io.Discard); err != nil || s.Mode != ModeLoopback {
+		t.Fatalf("expose with --loopback: %+v %v", s, err)
+	}
 	bad := writeConfig(t, `{"version":2,"token":"x"}`)
 	if _, err := Parse([]string{"--config", bad}, env(nil), io.Discard); err == nil {
 		t.Fatal("version 2 accepted")
