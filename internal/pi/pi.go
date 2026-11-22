@@ -275,25 +275,43 @@ func (a *Adapter) running() []procscan.Proc {
 }
 
 // liveByID maps session ids to the pi process that has them open: by --session/--session-id, else
-// by cwd to the newest session of that directory.
-func (a *Adapter) liveByID(files []file) map[string]procscan.Proc {
-	out := map[string]procscan.Proc{}
+// by cwd to the sessions of that directory written since the process started (procscan.Attribute;
+// pi has no registry).
+func (a *Adapter) liveByID(files []file) map[string]procscan.Match {
+	out := map[string]procscan.Match{}
+	byCwd := map[string][]procscan.Proc{}
 	for _, p := range a.running() {
 		if s := procscan.Flag(p.Args, "--session", "--session-id"); s != "" {
-			out[idFromName(s)] = p
+			out[idFromName(s)] = procscan.Match{Proc: p, Exact: true}
 			continue
 		}
-		for _, f := range files { // newest first
-			if m := a.meta(f); m.cwd != "" && filepath.Clean(m.cwd) == filepath.Clean(p.Cwd) {
-				out[m.id] = p
-				break
-			}
+		if p.Cwd != "" {
+			byCwd[filepath.Clean(p.Cwd)] = append(byCwd[filepath.Clean(p.Cwd)], p)
+		}
+	}
+	if len(byCwd) == 0 {
+		return out
+	}
+	cands := map[string][]procscan.Candidate{}
+	for _, f := range files {
+		m := a.meta(f)
+		if m.cwd == "" || byCwd[filepath.Clean(m.cwd)] == nil {
+			continue
+		}
+		if _, claimed := out[m.id]; claimed || a.IsHosted(m.id) {
+			continue
+		}
+		cands[filepath.Clean(m.cwd)] = append(cands[filepath.Clean(m.cwd)], procscan.Candidate{ID: m.id, Mod: f.mod})
+	}
+	for cwd, procs := range byCwd {
+		for id, m := range a.opts.Proc.Attribute(procs, cands[cwd]) {
+			out[id] = m
 		}
 	}
 	return out
 }
 
-func (a *Adapter) session(f file, m meta, live map[string]procscan.Proc) provider.Session {
+func (a *Adapter) session(f file, m meta, live map[string]procscan.Match) provider.Session {
 	s := provider.Session{
 		ID: m.id, Provider: Name, Title: m.title, Cwd: m.cwd, Updated: f.mod, Path: f.path,
 		Status: event.SessionIdle, Liveness: provider.Ended, Drive: provider.Drive{Prompt: provider.DriveNone},
@@ -304,7 +322,10 @@ func (a *Adapter) session(f file, m meta, live map[string]procscan.Proc) provide
 		return s
 	}
 	if p, ok := live[m.id]; ok {
-		s.Liveness, s.PID = provider.Terminal, p.PID
+		s.Liveness = provider.Terminal
+		if p.Exact { // else the process may hold another session: nothing goes to its pane
+			s.PID = p.PID
+		}
 		if _, ok := a.pane(s); ok {
 			s.Drive = provider.Drive{Prompt: provider.DriveTmux, CanAbort: true}
 		}

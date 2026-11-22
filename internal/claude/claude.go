@@ -241,7 +241,7 @@ func (a *Adapter) meta(f file) meta {
 }
 
 // live fills liveness, status, drive and pid for a session.
-func (a *Adapter) live(s *provider.Session, f *file, byCwd map[string]procscan.Proc) {
+func (a *Adapter) live(s *provider.Session, f *file, byCwd map[string]procscan.Match) {
 	s.Drive = provider.Drive{Prompt: provider.DriveNone}
 	if h, ok := a.hostedSession(s.ID); ok {
 		s.Liveness, s.Status, s.PID = provider.Hosted, h.status(), h.pid()
@@ -254,8 +254,11 @@ func (a *Adapter) live(s *provider.Session, f *file, byCwd map[string]procscan.P
 		reg = &e
 	} else {
 		s.Liveness, s.Status = provider.Ended, event.SessionIdle
-		if p, ok := byCwd[s.ID]; ok {
-			s.Liveness, s.PID = provider.Terminal, p.PID
+		if m, ok := byCwd[s.ID]; ok {
+			s.Liveness = provider.Terminal
+			if m.Exact { // else the process may hold another conversation: nothing goes to its pane
+				s.PID = m.PID
+			}
 			if f != nil && time.Since(f.mod) < recentWrite {
 				s.Status = event.SessionBusy
 			}
@@ -268,30 +271,61 @@ func (a *Adapter) live(s *provider.Session, f *file, byCwd map[string]procscan.P
 
 // unregistered maps session ids to live claude processes that the registry does not list (older
 // Claude Code versions, or a registry write that failed): by --resume/--session-id, else by cwd to the
-// newest transcript of that project directory.
-func (a *Adapter) unregistered(files []file) map[string]procscan.Proc {
-	_, pids := a.reg.load()
-	out := map[string]procscan.Proc{}
+// sessions of that project directory written since the process started (procscan.Attribute). files
+// must hold every transcript of those directories; nil lists them.
+func (a *Adapter) unregistered(files []file) map[string]procscan.Match {
+	entries, pids := a.reg.load()
+	out := map[string]procscan.Match{}
+	byDir := map[string][]procscan.Proc{}
 	for _, p := range a.running() {
 		if pids[p.PID] || slices.Contains(p.Args, "--version") {
 			continue
 		}
 		if id := procscan.Flag(p.Args, "--resume", "-r", "--session-id"); id != "" && !slices.Contains(p.Args, "--fork-session") {
-			out[id] = p
+			out[id] = procscan.Match{Proc: p, Exact: true}
 			continue
 		}
-		if p.Cwd == "" {
-			continue
+		if p.Cwd != "" {
+			dir := filepath.Join(a.projects(), ProjectDir(p.Cwd))
+			byDir[dir] = append(byDir[dir], p)
 		}
-		dir := filepath.Join(a.projects(), ProjectDir(p.Cwd))
-		var newest *file
-		for i := range files {
-			if filepath.Dir(files[i].path) == dir && (newest == nil || files[i].mod.After(newest.mod)) {
-				newest = &files[i]
+	}
+	for dir, procs := range byDir {
+		var cands []procscan.Candidate
+		for _, f := range a.filesIn(dir, files) {
+			if _, claimed := out[f.id]; claimed {
+				continue
+			}
+			if _, registered := entries[f.id]; registered || a.IsHosted(f.id) {
+				continue
+			}
+			cands = append(cands, procscan.Candidate{ID: f.id, Mod: f.mod})
+		}
+		for id, m := range a.opts.Proc.Attribute(procs, cands) {
+			out[id] = m
+		}
+	}
+	return out
+}
+
+// filesIn returns the transcripts of one project directory: from files, or read from disk when nil.
+func (a *Adapter) filesIn(dir string, files []file) []file {
+	var out []file
+	if files != nil {
+		for _, f := range files {
+			if filepath.Dir(f.path) == dir {
+				out = append(out, f)
 			}
 		}
-		if newest != nil {
-			out[newest.id] = p
+		return out
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			out = append(out, file{id: strings.TrimSuffix(e.Name(), ".jsonl"), path: filepath.Join(dir, e.Name()), mod: fi.ModTime(), size: fi.Size()})
 		}
 	}
 	return out
@@ -417,9 +451,9 @@ func (a *Adapter) Lookup(_ context.Context, id string) (provider.Session, bool, 
 	}
 	f := file{id: id, path: p, mod: fi.ModTime(), size: fi.Size()}
 	s := a.session(f, a.meta(f))
-	var byCwd map[string]procscan.Proc
+	var byCwd map[string]procscan.Match
 	if _, ok := a.reg.get(id); !ok {
-		byCwd = a.unregistered([]file{f})
+		byCwd = a.unregistered(nil) // every transcript of the directory, so Lookup agrees with Discover
 	}
 	a.live(&s, &f, byCwd)
 	return s, true, nil

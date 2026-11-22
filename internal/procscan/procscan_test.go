@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // fakeProc writes a minimal /proc/<pid> with stat, cmdline and a cwd link.
@@ -64,5 +65,65 @@ func TestRealSelf(t *testing.T) {
 	}
 	if !Default.Alive(os.Getpid(), "") {
 		t.Fatal("this process should be alive")
+	}
+}
+
+func TestFlagSkipsFlags(t *testing.T) {
+	if got := Flag([]string{"claude", "--resume", "--model", "x"}, "--resume"); got != "" {
+		t.Fatalf("--resume took the next flag as its value: %q", got)
+	}
+	if got := Flag([]string{"claude", "--resume", "abc"}, "--resume"); got != "abc" {
+		t.Fatal(got)
+	}
+	if got := Flag([]string{"pi", "--session=f.jsonl"}, "--session"); got != "f.jsonl" {
+		t.Fatal(got)
+	}
+}
+
+func TestRealStarted(t *testing.T) {
+	p := Proc{PID: os.Getpid()}
+	p.Start, _ = Default.StartTime(p.PID)
+	at, ok := Default.Started(p)
+	if !ok || time.Since(at) < 0 || time.Since(at) > time.Hour {
+		t.Fatalf("this test started at %v (%v)", at, ok)
+	}
+}
+
+func TestAttribute(t *testing.T) {
+	root := t.TempDir()
+	boot := time.Now().Add(-24 * time.Hour).Truncate(time.Second)
+	os.WriteFile(filepath.Join(root, "stat"), []byte("cpu 1 2 3\nbtime "+strconv.FormatInt(boot.Unix(), 10)+"\n"), 0o644)
+	sc := Scanner{Root: root}
+	ticks := func(at time.Time) string { return strconv.FormatInt(int64(at.Sub(boot)/time.Second)*clockTicks, 10) }
+	start := time.Now().Add(-time.Hour)
+	p1 := Proc{PID: 10, Start: ticks(start)}
+	p2 := Proc{PID: 11, Start: ticks(start.Add(time.Minute))}
+	old := Candidate{ID: "old", Mod: start.Add(-48 * time.Hour)}
+	today := Candidate{ID: "today", Mod: start.Add(30 * time.Minute)}
+	other := Candidate{ID: "other", Mod: start.Add(40 * time.Minute)}
+
+	if got, ok := sc.Started(p1); !ok || got.Sub(start).Abs() > time.Second {
+		t.Fatalf("started %v, want %v", got, start)
+	}
+	// One process, one session written since it started: exact. The old one is not live.
+	m := sc.Attribute([]Proc{p1}, []Candidate{old, today})
+	if len(m) != 1 || !m["today"].Exact || m["today"].PID != 10 {
+		t.Fatalf("%+v", m)
+	}
+	// Two sessions written since: both live, neither exact (either may be the process's).
+	m = sc.Attribute([]Proc{p1}, []Candidate{old, today, other})
+	if len(m) != 2 || m["today"].Exact || m["other"].Exact {
+		t.Fatalf("%+v", m)
+	}
+	// Two processes: nothing is exact.
+	m = sc.Attribute([]Proc{p1, p2}, []Candidate{old, today})
+	if len(m) != 1 || m["today"].Exact {
+		t.Fatalf("%+v", m)
+	}
+	// Nothing written since the start (pi -r picked an old session and waits): the newest counts as
+	// live, not exact.
+	m = sc.Attribute([]Proc{p1}, []Candidate{old})
+	if len(m) != 1 || m["old"].Exact {
+		t.Fatalf("%+v", m)
 	}
 }

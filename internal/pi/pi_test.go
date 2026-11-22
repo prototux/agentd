@@ -1,11 +1,14 @@
 package pi
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"net.prototux/agentd/internal/event"
 	"net.prototux/agentd/internal/jsonl"
@@ -108,5 +111,30 @@ func TestLiveByCwd(t *testing.T) {
 func TestIDFromName(t *testing.T) {
 	if got := idFromName("/x/2026-11-22T15-59-00-383Z_" + fixtureID + ".jsonl"); got != fixtureID {
 		t.Fatal(got)
+	}
+}
+
+// Two sessions of the live process's directory were written since it started: either may be its
+// own, so both are live, and neither gets its pane nor is resumed (a second writer would fork it).
+func TestLiveByCwdAmbiguous(t *testing.T) {
+	a := piHome(t, true)
+	root := filepath.Dir(a.opts.Dir)
+	// The process started an hour ago (btime and start ticks), both sessions are newer.
+	boot := time.Now().Add(-2 * time.Hour).Unix()
+	os.WriteFile(filepath.Join(root, "proc", "stat"), []byte("btime "+strconv.FormatInt(boot, 10)+"\n"), 0o644)
+	os.WriteFile(filepath.Join(root, "proc", "4242", "stat"), []byte("4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 360000 0 0\n"), 0o644)
+	dir := filepath.Join(a.sessionsDir(), "--work-spike-ws--")
+	second := "019d0000-0000-7000-8000-000000000002"
+	b, _ := os.ReadFile(fixture())
+	b = bytes.Replace(b, []byte(fixtureID), []byte(second), 1)
+	os.WriteFile(filepath.Join(dir, "2026-11-22T16-00-00-000Z_"+second+".jsonl"), b, 0o600)
+	for _, id := range []string{fixtureID, second} {
+		s, ok, _ := a.Lookup(context.Background(), id)
+		if !ok || s.Liveness != provider.Terminal || s.PID != 0 {
+			t.Fatalf("%s: %+v", id, s)
+		}
+		if _, err := a.Prompt(context.Background(), provider.PromptRequest{Text: "x", SessionID: id}); err != provider.ErrSessionLive {
+			t.Fatalf("prompt to %s: %v", id, err)
+		}
 	}
 }

@@ -343,3 +343,33 @@ func TestFollowerRegistryBusyWithoutPrompt(t *testing.T) {
 		t.Fatalf("idle from registry: %s", got)
 	}
 }
+
+// Without a registry entry, a claude process in the project directory makes live only the sessions
+// written since it started, and Lookup agrees with Discover: an old session of that directory is not
+// mapped to the process (a prompt would be typed into another conversation).
+func TestUnregisteredFallback(t *testing.T) {
+	a, claudeHome := home(t, "idle")
+	os.Remove(filepath.Join(claudeHome, "sessions", strconv.Itoa(tuiPID)+".json"))
+	proc := filepath.Join(filepath.Dir(claudeHome), "proc")
+	os.Symlink("/work/spike/ws", filepath.Join(proc, strconv.Itoa(tuiPID), "cwd"))
+	ticks, _ := strconv.ParseInt(tuiStart, 10, 64)
+	boot := time.Now().Add(-30*time.Minute).Unix() - ticks/100 // started 30 min ago, after every transcript
+	os.WriteFile(filepath.Join(proc, "stat"), []byte("btime "+strconv.FormatInt(boot, 10)+"\n"), 0o644)
+	ctx := context.Background()
+
+	s, _, _ := a.Lookup(ctx, headlessID)
+	if s.Liveness != provider.Ended {
+		t.Fatalf("old session mapped to the process: %+v", s)
+	}
+	// Nothing written since the start: the newest session counts as live, without a pid to type to.
+	s, _, _ = a.Lookup(ctx, tuiID)
+	if s.Liveness != provider.Terminal || s.PID != 0 || s.Drive.Prompt != provider.DriveNone {
+		t.Fatalf("newest session %+v", s)
+	}
+	// Written since the start: an exact match.
+	p := filepath.Join(claudeHome, "projects", ProjectDir("/work/spike/ws"), tuiID+".jsonl")
+	os.Chtimes(p, time.Now(), time.Now())
+	if s, _, _ = a.Lookup(ctx, tuiID); s.Liveness != provider.Terminal || s.PID != tuiPID {
+		t.Fatalf("written session %+v", s)
+	}
+}
