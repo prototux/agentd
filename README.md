@@ -36,14 +36,16 @@ Hosted sessions: a permission request or question the phone leaves unanswered fo
 Terminal sessions keep `--hook-wait`.
 
 Hosted pi loads agentd's approval extension (`-e ~/.config/agentd/pi-approval.ts`, embedded in the binary,
-rewritten 0600 whenever it differs): `bash`, `powershell`, `write` and `edit` calls ask the phone first and are
-blocked unless allowed. A hosted pi does not start when the file cannot be written.
+rewritten 0600 whenever it differs): every tool call except the read-only `read`, `grep`, `find`, `ls`,
+`tool_search` and `codemode` (MCP and extension tools included) asks the phone first and is blocked unless
+allowed. A hosted pi does not start when the file cannot be written or HOME is unset, and is ended when it does
+not report the extension loaded within 15 s or the extension reports an error.
 
 ## Install as a service
 
-`contrib/agentd.service` is a systemd user unit (`agentd serve`, restarted on failure). It holds no secrets and no
-flags: token, port and network mode come from `~/.even-terminal/config.json`. Switching over from even-terminal
-(decision S9):
+`contrib/agentd.service` is a systemd user unit (`agentd serve`, restarted on failure except a configuration error,
+exit 2). It holds no secrets and no flags: token, port and network mode come from `~/.even-terminal/config.json`.
+Switching over from even-terminal (decision S9):
 
 ```sh
 go build -o ~/.local/bin/agentd ./cmd/agentd             # through ~/.cache/amtest/heavy.sh on the workstation
