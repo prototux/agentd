@@ -517,6 +517,10 @@ func (t *agentTracker) agent(s *agentScan, stale func(time.Time) bool) event.Age
 		}
 		ag.EndedAt = ""
 		if ag.State != event.AgentRunning {
+			// The run's own last summary (the result's) says more than "StructuredOutput".
+			if p.LastToolSummary != "" {
+				ag.LastAction = event.Truncate(event.OneLine(p.LastToolSummary), lastActionLen)
+			}
 			ag.EndedAt = ag.UpdatedAt
 			if p.StartedAt > 0 && p.DurationMs > 0 {
 				ag.EndedAt = event.Timestamp(time.UnixMilli(p.StartedAt + p.DurationMs))
@@ -674,6 +678,8 @@ type agentFollower struct {
 	sum     agentSummary
 	journal *jsonl.Tailer
 	result  bool // the journal has this agent's result
+
+	backlogDone bool
 }
 
 func (f *agentFollower) Poll(_ context.Context) ([]event.Message, error) {
@@ -701,7 +707,11 @@ func (f *agentFollower) Poll(_ context.Context) ([]event.Message, error) {
 			}
 		})
 	}
-	if !fed && f.parser.InTurn() && (f.sum.finished || f.result) {
+	// A live agent may still flush records after its final answer: wait for a quiet poll. The backlog of
+	// one that ended closes at once.
+	backlog := !f.backlogDone
+	f.backlogDone = true
+	if (backlog || !fed) && f.parser.InTurn() && (f.sum.finished || f.result) {
 		msgs = append(msgs, f.parser.EndTurn()...)
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

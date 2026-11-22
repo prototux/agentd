@@ -92,7 +92,7 @@ func TestAgentsFromFixture(t *testing.T) {
 	build := agents["a0000000000000002"]
 	if build.Kind != event.KindWorkflow || build.RunID != doneRun || build.State != event.AgentDone ||
 		build.Label != "build step" || build.Phase != "Build" || build.ToolCount != 40 || build.Tokens == nil ||
-		*build.Tokens != 1000 || build.EndedAt == "" {
+		*build.Tokens != 1000 || build.EndedAt == "" || build.LastAction != "Anonymised summary" {
 		t.Fatalf("done run agent %+v", build)
 	}
 	done := runs[doneRun]
@@ -205,11 +205,28 @@ func TestFollowAgentTranscript(t *testing.T) {
 		if !strings.HasPrefix(got, "user_prompt status:busy") || !strings.Contains(got, "tool_start tool_end") {
 			t.Fatalf("%s: %s", c.id, got)
 		}
-		// The turn closes once the transcript stops at a final answer (or the journal has the result).
-		second, _ := f.Poll(ctx)
-		if ended := strings.HasSuffix(types(second), "result status:idle"); ended != c.ended {
+		// The backlog of an agent that ended (final answer, or its journal result) closes its turn.
+		if ended := strings.HasSuffix(got, "result status:idle"); ended != c.ended {
+			t.Fatalf("%s backlog: %s", c.id, got)
+		}
+		if second, _ := f.Poll(ctx); len(second) != 0 {
 			t.Fatalf("%s second poll: %s", c.id, types(second))
 		}
+	}
+	// A live agent's final answer closes the turn at the next quiet poll, not while records still come.
+	a2, dir := agentsHome(t)
+	path := filepath.Join(dir, "subagents", "workflows", liveRun, "agent-"+liveBusy+".jsonl")
+	f, _ := a2.FollowAgent(ctx, tuiID, liveBusy)
+	f.Poll(ctx)
+	fa, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	fa.WriteString(`{"isSidechain":true,"type":"user","timestamp":"2026-11-22T16:10:00.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"ok"}]}}` + "\n" +
+		`{"isSidechain":true,"type":"assistant","timestamp":"2026-11-22T16:10:01.000Z","message":{"role":"assistant","id":"m9","stop_reason":"end_turn","content":[{"type":"text","text":"All done."}]}}` + "\n")
+	fa.Close()
+	if got := types(must(f.Poll(ctx))); got != "tool_end text_delta" {
+		t.Fatalf("live final answer: %s", got)
+	}
+	if got := types(must(f.Poll(ctx))); got != "result status:idle" {
+		t.Fatalf("quiet poll after the final answer: %s", got)
 	}
 }
 
@@ -242,4 +259,11 @@ func TestHostedRequestNamesSubagent(t *testing.T) {
 	if id, l := h.requestAgent(canUseTool{AgentID: liveBusy, ToolUseID: "toolu_x"}); id != liveBusy || l != "live review" {
 		t.Fatal(id, l)
 	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }
