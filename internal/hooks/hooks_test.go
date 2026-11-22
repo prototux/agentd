@@ -191,9 +191,13 @@ func TestReceiverStopQueue(t *testing.T) {
 	if _, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"Stop","stop_hook_active":true}`); b != `{}` {
 		t.Fatal("queue delivered twice:", b)
 	}
+	rc.Stop.Push("term", "deploy to prod now")
 	post(t, ts, secret, `{"session_id":"term","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}`)
 	if rc.Hooked("term") {
 		t.Fatal("ended session still hooked")
+	}
+	if rc.Stop.Len("term") != 0 {
+		t.Fatal("queued text survived SessionEnd: a resumed session would get it")
 	}
 }
 

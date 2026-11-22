@@ -368,7 +368,7 @@ func TestTerminalDelivery(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "later", SessionID: "term", Drive: provider.DriveStopHook}); err != nil {
 		t.Fatal(err)
 	}
-	if stop.Pop("term") != "later" {
+	if text, _ := stop.Pop("term"); text != "later" {
 		t.Fatal("not queued for the Stop hook")
 	}
 	until(t, h, "term", is[event.Notification])

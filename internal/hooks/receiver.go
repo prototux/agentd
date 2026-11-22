@@ -11,6 +11,7 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -192,6 +193,13 @@ func (rc *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	use := rc.mark(in)
 	switch in.Event {
+	case "SessionEnd":
+		if rc.Stop != nil {
+			if n := rc.Stop.Clear(in.SessionID); n > 0 {
+				rc.notify(in.SessionID, "Not delivered", fmt.Sprintf("The session ended; %d queued message(s) were dropped", n))
+			}
+		}
+		reply(nil)
 	case "PermissionRequest":
 		if in.ToolUseID == "" {
 			in.ToolUseID = use // the matching PreToolUse's id: the app can tie the request to the tool
@@ -248,12 +256,21 @@ func PermissionOutput(req approval.Request, ans approval.Answer) any {
 	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": decision}}
 }
 
+func (rc *Receiver) notify(id, title, msg string) {
+	if rc.Sink != nil {
+		rc.Sink.Publish(id, event.Notification{Title: title, Message: msg})
+	}
+}
+
 // stop hands queued phone prompts to Claude when its turn ends.
 func (rc *Receiver) stop(in Input) any {
 	if rc.Stop == nil {
 		return nil
 	}
-	text := rc.Stop.Pop(in.SessionID)
+	text, stale := rc.Stop.Pop(in.SessionID)
+	if stale > 0 {
+		rc.notify(in.SessionID, "Not delivered", fmt.Sprintf("%d queued message(s) were too old to send", stale))
+	}
 	if text == "" {
 		return nil
 	}

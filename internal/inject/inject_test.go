@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"net.prototux/agentd/internal/procscan"
 )
@@ -176,8 +177,9 @@ func TestPeerToken(t *testing.T) {
 }
 
 func TestStopQueue(t *testing.T) {
-	var q StopQueue
-	if q.Pop("s") != "" {
+	now := time.Now()
+	q := StopQueue{TTL: time.Minute, Now: func() time.Time { return now }}
+	if text, _ := q.Pop("s"); text != "" {
 		t.Fatal("empty queue popped text")
 	}
 	q.Push("s", "one")
@@ -185,10 +187,21 @@ func TestStopQueue(t *testing.T) {
 	if q.Len("s") != 2 {
 		t.Fatal(q.Len("s"))
 	}
-	if got := q.Pop("s"); got != "one\n\ntwo" {
-		t.Fatalf("%q", got)
+	if got, stale := q.Pop("s"); got != "one\n\ntwo" || stale != 0 {
+		t.Fatalf("%q %d", got, stale)
 	}
 	if q.Len("s") != 0 {
 		t.Fatal("not emptied")
+	}
+	// An old prompt (the turn was interrupted, the session resumed days later) is dropped.
+	q.Push("s", "deploy to prod now")
+	now = now.Add(2 * time.Minute)
+	q.Push("s", "fresh")
+	if got, stale := q.Pop("s"); got != "fresh" || stale != 1 {
+		t.Fatalf("%q %d", got, stale)
+	}
+	q.Push("s", "x")
+	if q.Clear("s") != 1 || q.Len("s") != 0 {
+		t.Fatal("not cleared")
 	}
 }

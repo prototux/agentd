@@ -236,6 +236,11 @@ func (a *Adapter) deliver(ctx context.Context, s provider.Session, req provider.
 		}
 		return inject.Inbox(reg.MessagingSocketPath, tok, req.Text)
 	case provider.DriveStopHook:
+		// The Stop hook fires only when a turn ends: refuse (unless asked for by name) when the session
+		// is idle now, not 500 ms ago, so the text does not wait silently for some later turn.
+		if e, ok := a.reg.fresh(s.ID); ok && e.State() == event.SessionIdle && req.Drive == "" {
+			return provider.ConflictError("Session is idle: a queued message would wait for its next turn (send with drive \"stophook\" to queue it anyway)")
+		}
 		a.opts.Stop.Push(s.ID, req.Text)
 		if a.opts.Sink != nil {
 			a.opts.Sink.Publish(s.ID, event.Notification{Title: "Queued", Message: "Delivered when the current turn ends"})
