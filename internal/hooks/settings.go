@@ -61,7 +61,7 @@ func (o object) MarshalJSON() ([]byte, error) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		k, _ := json.Marshal(f.Key)
+		k, _ := marshal(f.Key)
 		b.Write(k)
 		b.WriteByte(':')
 		b.Write(f.Value)
@@ -149,9 +149,9 @@ func stripOurs(hooks object) (object, []string, error) {
 			if len(entries) == 0 {
 				continue
 			}
-			list, _ := json.Marshal(entries)
+			list, _ := marshal(entries)
 			grp.set("hooks", list)
-			b, _ := json.Marshal(grp)
+			b, _ := marshal(grp)
 			kept = append(kept, b)
 		}
 		if had {
@@ -160,7 +160,7 @@ func stripOurs(hooks object) (object, []string, error) {
 		if had && len(kept) == 0 {
 			continue
 		}
-		v, _ := json.Marshal(kept)
+		v, _ := marshal(kept)
 		if !had {
 			v = ev.Value
 		}
@@ -200,18 +200,18 @@ func Install(o InstallOptions) (Result, error) {
 			if ev == "PermissionRequest" {
 				timeout = int(wait.Seconds()) + 15
 			}
-			entry, _ := json.Marshal(hookEntry{Type: "command", Command: fmt.Sprintf("%s --timeout %d", o.Command, timeout-2), Timeout: timeout})
+			entry, _ := marshal(hookEntry{Type: "command", Command: fmt.Sprintf("%s --timeout %d", o.Command, timeout-2), Timeout: timeout})
 			grp := object{}
 			if slices.Contains(toolEvents, ev) {
 				grp.set("matcher", json.RawMessage(`"*"`))
 			}
 			grp.set("hooks", json.RawMessage("["+string(entry)+"]"))
-			g, _ := json.Marshal(grp)
+			g, _ := marshal(grp)
 			var groups []json.RawMessage
 			if raw, ok := hooks.get(ev); ok {
 				_ = json.Unmarshal(raw, &groups)
 			}
-			list, _ := json.Marshal(append(groups, g))
+			list, _ := marshal(append(groups, g))
 			hooks.set(ev, list)
 		}
 		return hooks
@@ -253,6 +253,10 @@ func edit(path string, now func() time.Time, change func(object) object) (Result
 	if now == nil {
 		now = time.Now
 	}
+	// A symlinked settings.json (a dotfile manager) is edited where it points, so the link stays.
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
 	data, err := os.ReadFile(path)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -282,10 +286,10 @@ func edit(path string, now func() time.Time, change func(object) object) (Result
 	if len(hooks) == 0 {
 		top.del("hooks")
 	} else {
-		h, _ := json.Marshal(hooks)
+		h, _ := marshal(hooks)
 		top.set("hooks", h)
 	}
-	compact, _ := json.Marshal(top)
+	compact, _ := marshal(top)
 	var out bytes.Buffer
 	if err := json.Indent(&out, compact, "", indentOf(data)); err != nil {
 		return Result{}, err
@@ -323,6 +327,10 @@ func edit(path string, now func() time.Time, change func(object) object) (Result
 	if err := tmp.Close(); err != nil {
 		return Result{}, err
 	}
+	// Claude Code may have written the file meanwhile: never replace a change we did not read.
+	if cur, err := os.ReadFile(path); (err == nil) != exists || !bytes.Equal(cur, data) {
+		return Result{}, fmt.Errorf("%s changed while agentd edited it; nothing written, run the command again", path)
+	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return Result{}, err
 	}
@@ -339,6 +347,18 @@ func indentOf(data []byte) string {
 		}
 	}
 	return "  "
+}
+
+// marshal is json.Marshal without HTML escaping: the owner's "&&" and "<" stay as written, and an
+// edit that changes nothing compares equal to the file.
+func marshal(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 func sameJSON(a, b []byte) bool {

@@ -481,3 +481,34 @@ func TestRelayAndReceiverAuthenticateEachOther(t *testing.T) {
 		t.Fatalf("impostor saw %q", seen)
 	}
 }
+
+// The owner's text survives an install and uninstall byte for byte ("&&" is not escaped), a no-op
+// uninstall writes nothing, and a symlinked settings.json stays a symlink.
+func TestSettingsKeepOwnerTextAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "dotfiles", "settings.json")
+	os.MkdirAll(filepath.Dir(real), 0o700)
+	owner := "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"cd ~/x && make lint <in >out\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+	os.WriteFile(real, []byte(owner), 0o644)
+	link := filepath.Join(dir, "settings.json")
+	os.Symlink(real, link)
+
+	if res, err := Uninstall(link, nil); err != nil || res.Changed || res.Backup != "" {
+		t.Fatalf("no-op uninstall: %+v %v", res, err)
+	}
+	if _, err := Install(InstallOptions{Settings: link, Command: "'/opt/agentd/agentd' hooks relay --port 3457"}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the symlink was replaced by a file")
+	}
+	if b, _ := os.ReadFile(real); !strings.Contains(string(b), `"cd ~/x && make lint <in >out"`) {
+		t.Fatalf("owner's hook changed:\n%s", b)
+	}
+	if _, err := Uninstall(link, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(real); string(b) != owner {
+		t.Fatalf("after uninstall:\n%s\nwant:\n%s", b, owner)
+	}
+}
