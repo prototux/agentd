@@ -373,3 +373,24 @@ func TestUnregisteredFallback(t *testing.T) {
 		t.Fatalf("written session %+v", s)
 	}
 }
+
+// History reads the transcript from the end: a long transcript gives its last entries, and a glob
+// pattern is no session id.
+func TestHistoryFromTheEndAndIDPatterns(t *testing.T) {
+	a, claudeHome := home(t, "idle")
+	p := filepath.Join(claudeHome, "projects", ProjectDir("/work/spike/ws"), headlessID+".jsonl")
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	pad := strings.Repeat("x", 1000)
+	for i := 0; i < 600; i++ { // ~600 KB: beyond the first window
+		f.WriteString(`{"type":"user","message":{"role":"user","content":"prompt ` + strconv.Itoa(i) + " " + pad + `"}}` + "\n")
+	}
+	f.WriteString(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"last answer"}]}}` + "\n")
+	f.Close()
+	h, err := a.History(context.Background(), headlessID, 3)
+	if err != nil || len(h) != 3 || h[2].Text != "last answer" || !strings.HasPrefix(h[0].Text, "prompt 598 ") {
+		t.Fatalf("%d entries, %v", len(h), err)
+	}
+	if _, ok, _ := a.Lookup(context.Background(), "[9]"+headlessID[1:]); ok {
+		t.Fatal("a glob pattern matched a session")
+	}
+}

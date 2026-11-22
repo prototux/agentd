@@ -5,7 +5,12 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"net.prototux/agentd/internal/provider"
 )
+
+// sseWriteTimeout bounds one write to an SSE client.
+const sseWriteTimeout = 30 * time.Second
 
 // events is the SSE stream (API reference §4): ":ok" at once, the buffer when needReplay=true, then
 // each new message as "id: <n>\ndata: <json>\n\n", and ":heartbeat" every 15 s.
@@ -20,8 +25,15 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeProviderError(w, err)
 		return
 	}
+	if !provider.ValidID(id) {
+		writeProviderError(w, provider.ErrNotFound)
+		return
+	}
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{}) // a stream lives as long as the client keeps it
+	// A stream lives as long as the client keeps it, but each write must finish in time: a client that
+	// stops reading would otherwise hold this goroutine until TCP gives up.
+	deadline := func() { _ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) }
+	deadline()
 
 	sub, backlog := s.Hub.Subscribe(r.Context(), id)
 	defer sub.Close()
@@ -35,6 +47,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 
 	bw := bufio.NewWriterSize(w, 32<<10)
 	flush := func() bool {
+		deadline()
 		if bw.Flush() != nil {
 			return false
 		}
@@ -57,8 +70,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-beat.C:
+			deadline()
 			bw.WriteString(":heartbeat\n\n")
 		case e, ok := <-sub.C():
+			deadline() // bw may flush on its own when full
 			if !ok {
 				return // fell too far behind: the client reconnects and replays
 			}

@@ -156,6 +156,21 @@ type ConflictError string
 
 func (e ConflictError) Error() string { return string(e) }
 
+// ValidID reports whether id can name a session: letters, digits, '-' and '_' (UUIDs and pi's ids),
+// up to 128 characters. Anything else is no session; checking it once keeps ids out of file paths and
+// glob patterns ('*', '?' and '[' would match other sessions' files).
+func ValidID(id string) bool {
+	if id == "" || len(id) > 128 || id[0] == '-' || id[0] == '_' {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // StaleError answers a decision that cannot be matched to exactly one pending request (the one it
 // names has ended, or several are pending and it names none): 409 with code request_not_pending.
 type StaleError string
@@ -255,6 +270,9 @@ func (r *Registry) All() []Adapter {
 // Find looks a session up, trying the named provider first and then the others: clients pass the
 // provider they believe a session has, and a wrong guess should not hide it.
 func (r *Registry) Find(ctx context.Context, preferred, id string) (Adapter, Session, error) {
+	if !ValidID(id) {
+		return nil, Session{}, ErrNotFound
+	}
 	adapters := r.All()
 	if preferred != "" {
 		if a, err := r.Get(preferred); err == nil {

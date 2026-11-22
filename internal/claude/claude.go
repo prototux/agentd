@@ -407,7 +407,7 @@ func (a *Adapter) Discover(_ context.Context, opts provider.ListOptions) ([]prov
 
 // path finds the transcript of a session id.
 func (a *Adapter) path(id string) (string, bool) {
-	if id == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
+	if !provider.ValidID(id) { // also keeps glob metacharacters out of the pattern below
 		return "", false
 	}
 	a.mu.Lock()
@@ -468,11 +468,30 @@ func (a *Adapter) History(_ context.Context, id string, limit int) ([]provider.H
 	if !ok {
 		return []provider.HistoryEntry{}, nil
 	}
-	t := &jsonl.Tailer{Path: p}
-	lines, _, err := t.Next()
-	if err != nil {
-		return nil, err
+	// Read from the end, a growing window, until it holds limit entries: transcripts reach tens of MB
+	// and /history wants the last few turns.
+	var out []provider.HistoryEntry
+	for window := int64(historyWindow); ; window *= 4 {
+		lines, err := jsonl.ReadTail(p, window)
+		if err != nil {
+			return nil, err
+		}
+		out = historyEntries(lines)
+		fi, err := os.Stat(p)
+		if limit > 0 && len(out) >= limit || err != nil || window >= fi.Size() {
+			break
+		}
 	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+// historyWindow is the first tail read by History.
+const historyWindow = 256 << 10
+
+func historyEntries(lines [][]byte) []provider.HistoryEntry {
 	out := []provider.HistoryEntry{}
 	for _, line := range lines {
 		var r record
@@ -505,10 +524,7 @@ func (a *Adapter) History(_ context.Context, id string, limit int) ([]provider.H
 			}
 		}
 	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out, nil
+	return out
 }
 
 func (a *Adapter) Raw(_ context.Context, id string, limit int) ([]any, error) {

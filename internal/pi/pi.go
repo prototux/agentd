@@ -367,7 +367,7 @@ func (a *Adapter) Discover(_ context.Context, opts provider.ListOptions) ([]prov
 }
 
 func (a *Adapter) find(id string) (file, bool) {
-	if id == "" || strings.ContainsAny(id, `/\`) {
+	if !provider.ValidID(id) { // also keeps glob metacharacters out of the pattern below
 		return file{}, false
 	}
 	matches, _ := filepath.Glob(filepath.Join(a.sessionsDir(), "*", "*_"+id+".jsonl"))
@@ -394,10 +394,25 @@ func (a *Adapter) History(_ context.Context, id string, limit int) ([]provider.H
 	if !ok {
 		return out, nil
 	}
-	lines, _, err := (&jsonl.Tailer{Path: f.path}).Next()
-	if err != nil {
-		return nil, err
+	// From the end, a growing window, until it holds limit entries (session files grow large).
+	for window := int64(256 << 10); ; window *= 4 {
+		lines, err := jsonl.ReadTail(f.path, window)
+		if err != nil {
+			return nil, err
+		}
+		out = historyEntries(lines)
+		if limit > 0 && len(out) >= limit || window >= f.size {
+			break
+		}
 	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func historyEntries(lines [][]byte) []provider.HistoryEntry {
+	out := []provider.HistoryEntry{}
 	for _, l := range lines {
 		var e entry
 		if json.Unmarshal(l, &e) != nil || e.Type != "message" || e.Message == nil {
@@ -416,10 +431,7 @@ func (a *Adapter) History(_ context.Context, id string, limit int) ([]provider.H
 			}
 		}
 	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out, nil
+	return out
 }
 
 func (a *Adapter) Raw(_ context.Context, id string, limit int) ([]any, error) {
