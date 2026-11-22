@@ -22,6 +22,10 @@ ExecStart=%h/.local/bin/agentd serve
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=5
+# Exit 2 is a configuration error (bad flag or AGENTD_SESSION_PROVIDERS, no token): restarting cannot fix
+# it, so the unit fails and shows up in systemctl --user --failed. Exit 1 (address not up yet, port in use)
+# is retried.
+RestartPreventExitStatus=2
 # On stop agentd ends its hosted claude and pi processes itself (5 s each at most) before systemd kills
 # what is left.
 TimeoutStopSec=20
