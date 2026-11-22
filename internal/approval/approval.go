@@ -10,7 +10,10 @@
 //
 // Every request has an id, its toolUseId (the agent's tool_use_id, or one agentd makes up when the
 // agent sends none). An answer names it, or, from a client that sends no id, applies only when exactly
-// one request of its kind is pending: a decision must never reach a request the user did not see.
+// one request of its kind is pending: a decision must never reach a request the user did not see. So an
+// answer without an id is also refused for a request that opened after another one in the session
+// ended unanswered (expired, cancelled) less than a minute ago, or after one was answered a moment ago:
+// a client that names no request may still show the old card, or send a tap twice.
 package approval
 
 import (
@@ -97,18 +100,37 @@ func hasSuggestions(raw json.RawMessage) bool {
 type pending struct {
 	req Request     // req.ToolUseID is the request id, unique among the session's pending requests
 	ch  chan Answer // buffered (1), filled under Broker.mu by the one take that removed the request
+	at  time.Time   // when it was published
+}
+
+// How long after a request ends an answer without a toolUseId is refused for a newer one: a
+// client may show an unanswered card until it reconnects, while a repeated tap comes at once.
+const (
+	unansweredGuard = time.Minute
+	answeredGuard   = 2 * time.Second
+)
+
+// closed is when a session's latest request of a kind ended without an answer from the phone, and
+// when the phone last answered one. Kinds are apart: a permission answer never reaches a question.
+type closed struct{ unanswered, answered time.Time }
+
+type closedKey struct {
+	session string
+	kind    Kind
 }
 
 // Broker is the set of pending requests, by session.
 type Broker struct {
 	sink provider.Sink
+	now  func() time.Time // time.Now; tests move it
 
 	mu      sync.Mutex
 	pending map[string][]*pending
+	closed  map[closedKey]closed
 }
 
 func NewBroker(sink provider.Sink) *Broker {
-	return &Broker{sink: sink, pending: map[string][]*pending{}}
+	return &Broker{sink: sink, now: time.Now, pending: map[string][]*pending{}, closed: map[closedKey]closed{}}
 }
 
 // Ask publishes the request and waits for the phone's answer. ok is false when ctx ends first, or
@@ -119,7 +141,7 @@ func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
 	if req.ToolUseID == "" || b.findLocked(req.SessionID, req.ToolUseID) != nil {
 		req.ToolUseID = "agentd_" + ids.Hex(8) // hook calls may carry no tool_use_id
 	}
-	p.req = req
+	p.req, p.at = req, b.now()
 	b.pending[req.SessionID] = append(b.pending[req.SessionID], p)
 	b.mu.Unlock()
 	b.publish(req.SessionID, requestMessage(req))
@@ -139,14 +161,12 @@ func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
 	case <-expire:
 		timedOut = true
 	}
-	b.remove(p)
-	// take fills the channel under the lock it removes the request with: after remove, either the
-	// answer is there or no answer will come.
-	select {
-	case ans = <-p.ch:
+	if b.remove(p) {
+		// answer fills the channel under the lock it removes the request with: when remove found
+		// it gone, the answer is there.
+		ans = <-p.ch
 		b.publish(req.SessionID, resultMessage(req, ans))
 		return ans, true
-	default:
 	}
 	b.publish(req.SessionID, expiredMessage(req))
 	note := req.Note
@@ -195,15 +215,50 @@ func (b *Broker) publish(id string, m event.Message) {
 	}
 }
 
-func (b *Broker) remove(p *pending) {
+// remove takes a request that ended without an answer off the pending list and records that. It
+// reports true instead when answer took the request first.
+func (b *Broker) remove(p *pending) (answered bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	list := slices.DeleteFunc(b.pending[p.req.SessionID], func(x *pending) bool { return x == p })
-	if len(list) == 0 {
-		delete(b.pending, p.req.SessionID)
-	} else {
-		b.pending[p.req.SessionID] = list
+	id := p.req.SessionID
+	if !slices.Contains(b.pending[id], p) {
+		return true
 	}
+	list := slices.DeleteFunc(b.pending[id], func(x *pending) bool { return x == p })
+	if len(list) == 0 {
+		delete(b.pending, id)
+	} else {
+		b.pending[id] = list
+	}
+	k := closedKey{id, p.req.Kind}
+	c := b.closed[k]
+	c.unanswered = b.now()
+	b.closed[k] = c
+	b.pruneLocked()
+	return false
+}
+
+// pruneLocked forgets closures too old to matter, so closed does not grow with every session seen.
+func (b *Broker) pruneLocked() {
+	now := b.now()
+	for k, c := range b.closed {
+		if now.Sub(c.unanswered) > unansweredGuard && now.Sub(c.answered) > answeredGuard {
+			delete(b.closed, k)
+		}
+	}
+}
+
+// unseenLocked reports why an answer that names no request must not go to p: p opened after
+// another request of the session ended, recently enough that the answer may be meant for that one.
+func (b *Broker) unseenLocked(p *pending) string {
+	c, now := b.closed[closedKey{p.req.SessionID, p.req.Kind}], b.now()
+	switch {
+	case p.at.After(c.unanswered) && now.Sub(c.unanswered) < unansweredGuard:
+		return "an earlier request ended unanswered"
+	case p.at.After(c.answered) && now.Sub(c.answered) < answeredGuard:
+		return "an earlier request was just answered"
+	}
+	return ""
 }
 
 // answer removes the pending request reqID of a kind (or, when reqID is empty, the only one) and
@@ -232,6 +287,11 @@ func (b *Broker) answer(id, reqID string, kind Kind, build func(Request) (Answer
 		return provider.StaleError(fmt.Sprintf("%d %s requests are pending: name one with toolUseId", len(match), what))
 	}
 	p := match[0]
+	if reqID == "" {
+		if why := b.unseenLocked(p); why != "" {
+			return provider.StaleError(fmt.Sprintf("A new %s is pending and %s: name it with toolUseId %s", what, why, p.req.ToolUseID))
+		}
+	}
 	ans, err := build(p.req)
 	if err != nil {
 		return err
@@ -240,6 +300,10 @@ func (b *Broker) answer(id, reqID string, kind Kind, build func(Request) (Answer
 	if len(b.pending[id]) == 0 {
 		delete(b.pending, id)
 	}
+	k := closedKey{id, kind}
+	c := b.closed[k]
+	c.answered = b.now()
+	b.closed[k] = c
 	p.ch <- ans // buffered and filled once: never blocks
 	return nil
 }

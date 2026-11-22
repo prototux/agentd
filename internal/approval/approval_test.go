@@ -281,3 +281,88 @@ func TestRequestIDsAreMadeUp(t *testing.T) {
 		t.Fatalf("ids %q %q", a, c)
 	}
 }
+
+// An answer that names no request must not reach one that opened after another ended unanswered (the
+// card a client still shows) or was just answered (a repeated tap): it needs the toolUseId then.
+func TestAnswerWithoutIDAfterAnEndedRequest(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	var mu sync.Mutex
+	now := time.Now()
+	b.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	ask := func(id string, kind Kind, ctx context.Context) chan Answer {
+		done := make(chan Answer, 1)
+		n := len(s.types())
+		go func() {
+			a, _ := b.Ask(ctx, Request{SessionID: "s", Kind: kind, ToolName: "Bash", ToolUseID: id, Timeout: time.Hour,
+				Questions: []event.Question{{Question: "Q"}}, Input: map[string]any{"command": id}})
+			done <- a
+		}()
+		waitPublished(t, s, n+1)
+		return done
+	}
+	var stale provider.StaleError
+
+	// A ends unanswered (expired, cancelled), then B opens: Allow without an id is refused.
+	ctx, cancel := context.WithCancel(context.Background())
+	a := ask("A", Permission, ctx)
+	cancel()
+	<-a
+	advance(time.Second)
+	bAns := ask("B", Permission, context.Background())
+	if err := b.Permission("s", "", Allow); !errors.As(err, &stale) {
+		t.Fatalf("id-less answer went to the unseen request: %v", err)
+	}
+	// A question is apart: the expired permission does not hold it.
+	q := ask("Q1", Question, context.Background())
+	if err := b.Question("s", "", map[string]string{"": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	<-q
+	// After the guard, or with the id, B is answered.
+	advance(unansweredGuard)
+	if err := b.Permission("s", "", Deny); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-bAns; got.Decision != Deny {
+		t.Fatalf("B got %+v", got)
+	}
+
+	// B was just answered and C opens: a repeated tap is refused, C's id works.
+	advance(time.Millisecond)
+	c := ask("C", Permission, context.Background())
+	if err := b.Permission("s", "", Allow); !errors.As(err, &stale) {
+		t.Fatalf("repeated tap went to C: %v", err)
+	}
+	if err := b.Permission("s", "C", Allow); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-c; got.Decision != Allow {
+		t.Fatalf("C got %+v", got)
+	}
+	// A request that was pending before the other one ended was seen: no guard.
+	d := ask("D", Permission, context.Background())
+	advance(answeredGuard)
+	e := ask("E", Permission, context.Background())
+	if err := b.Permission("s", "E", Deny); err != nil {
+		t.Fatal(err)
+	}
+	<-e
+	if err := b.Permission("s", "", Allow); err != nil {
+		t.Fatalf("D was on screen before E ended: %v", err)
+	}
+	<-d
+	// Old closures are forgotten.
+	advance(2 * unansweredGuard)
+	ctx, cancel = context.WithCancel(context.Background())
+	f := ask("F", Permission, ctx)
+	cancel()
+	<-f
+	b.mu.Lock()
+	n := len(b.closed)
+	b.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d closures kept", n)
+	}
+}
