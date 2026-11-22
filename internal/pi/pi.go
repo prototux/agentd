@@ -1,0 +1,447 @@
+// Package pi follows pi coding-agent sessions (~/.pi/agent/sessions/--<cwd>--/<ts>_<id>.jsonl, format
+// per pi's docs/session-format.md, version 3): discovery, liveness from /proc, and parsing into the
+// message vocabulary. Hosting (pi --mode rpc) comes later.
+package pi
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/jsonl"
+	"net.prototux/agentd/internal/procscan"
+	"net.prototux/agentd/internal/provider"
+)
+
+// Name is the provider name.
+const Name = "pi"
+
+const (
+	headBytes = 64 << 10
+	tailBytes = 256 << 10
+	titleLen  = 64
+)
+
+type Options struct {
+	Dir  string // ~/.pi/agent (PI_CODING_AGENT_DIR)
+	Proc procscan.Scanner
+	// ProcTTL caches the process scan (default 1 s).
+	ProcTTL time.Duration
+}
+
+type Adapter struct {
+	opts Options
+
+	mu      sync.Mutex
+	metas   map[string]meta
+	procAt  time.Time
+	procs   []procscan.Proc
+	version string
+}
+
+func New(opts Options) *Adapter {
+	if opts.Dir == "" {
+		if d := os.Getenv("PI_CODING_AGENT_DIR"); d != "" {
+			opts.Dir = d
+		} else {
+			home, _ := os.UserHomeDir()
+			opts.Dir = filepath.Join(home, ".pi", "agent")
+		}
+	}
+	if opts.Proc.Root == "" {
+		opts.Proc = procscan.Default
+	}
+	if opts.ProcTTL <= 0 {
+		opts.ProcTTL = time.Second
+	}
+	return &Adapter{opts: opts, metas: map[string]meta{}}
+}
+
+func (a *Adapter) Name() string { return Name }
+
+func (a *Adapter) sessionsDir() string { return filepath.Join(a.opts.Dir, "sessions") }
+
+// entry is the part of a session line agentd reads.
+type entry struct {
+	Type      string   `json:"type"`
+	ID        string   `json:"id"`
+	Timestamp string   `json:"timestamp"`
+	Cwd       string   `json:"cwd"`
+	Name      string   `json:"name"`    // session_info
+	Summary   string   `json:"summary"` // compaction
+	ModelID   string   `json:"modelId"` // model_change
+	Message   *message `json:"message"`
+}
+
+type message struct {
+	Role         string          `json:"role"`
+	Content      json.RawMessage `json:"content"`
+	Model        string          `json:"model"`
+	StopReason   string          `json:"stopReason"`
+	ErrorMessage string          `json:"errorMessage"`
+	ToolCallID   string          `json:"toolCallId"`
+	ToolName     string          `json:"toolName"`
+	IsError      bool            `json:"isError"`
+	Usage        *struct {
+		Input      int64 `json:"input"`
+		Output     int64 `json:"output"`
+		CacheRead  int64 `json:"cacheRead"`
+		CacheWrite int64 `json:"cacheWrite"`
+		Cost       struct {
+			Total float64 `json:"total"`
+		} `json:"cost"`
+	} `json:"usage"`
+}
+
+type block struct {
+	Type      string         `json:"type"`
+	Text      string         `json:"text"`
+	ID        string         `json:"id"`
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+}
+
+func (m *message) blocks() []block {
+	if m == nil || len(m.Content) == 0 {
+		return nil
+	}
+	if m.Content[0] == '"' {
+		var s string
+		_ = json.Unmarshal(m.Content, &s)
+		return []block{{Type: "text", Text: s}}
+	}
+	var bs []block
+	_ = json.Unmarshal(m.Content, &bs)
+	return bs
+}
+
+func (m *message) text() string {
+	var parts []string
+	for _, b := range m.blocks() {
+		switch b.Type {
+		case "text":
+			parts = append(parts, b.Text)
+		case "image":
+			parts = append(parts, "[image]")
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+type meta struct {
+	size     int64
+	mod      time.Time
+	id, cwd  string
+	title    string
+	model    string
+	lastRole string // role of the last message entry, for the live status
+	lastStop string
+}
+
+type file struct {
+	path string
+	mod  time.Time
+	size int64
+}
+
+func (a *Adapter) files() []file {
+	dirs, err := os.ReadDir(a.sessionsDir())
+	if err != nil {
+		return nil
+	}
+	var out []file
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		dir := filepath.Join(a.sessionsDir(), d.Name())
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			if fi, err := e.Info(); err == nil {
+				out = append(out, file{path: filepath.Join(dir, e.Name()), mod: fi.ModTime(), size: fi.Size()})
+			}
+		}
+	}
+	slices.SortFunc(out, func(x, y file) int { return y.mod.Compare(x.mod) })
+	return out
+}
+
+// idFromName takes the id from "<timestamp>_<id>.jsonl"; the header line is authoritative.
+func idFromName(path string) string {
+	base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	if i := strings.LastIndexByte(base, '_'); i >= 0 {
+		return base[i+1:]
+	}
+	return base
+}
+
+func (a *Adapter) meta(f file) meta {
+	a.mu.Lock()
+	m, ok := a.metas[f.path]
+	a.mu.Unlock()
+	if ok && m.size == f.size && m.mod.Equal(f.mod) {
+		return m
+	}
+	m = meta{size: f.size, mod: f.mod, id: idFromName(f.path)}
+	var firstPrompt, name string
+	scan := func(lines [][]byte, last bool) {
+		for _, l := range lines {
+			var e entry
+			if json.Unmarshal(l, &e) != nil {
+				continue
+			}
+			switch e.Type {
+			case "session":
+				m.id, m.cwd = firstNonEmpty(e.ID, m.id), e.Cwd
+			case "session_info":
+				if e.Name != "" {
+					name = e.Name
+				}
+			case "message":
+				if e.Message == nil || e.Message.Role == "system" {
+					continue
+				}
+				if firstPrompt == "" && e.Message.Role == "user" {
+					firstPrompt = e.Message.text()
+				}
+				if last {
+					m.lastRole, m.lastStop = e.Message.Role, e.Message.StopReason
+					if e.Message.Model != "" {
+						m.model = e.Message.Model
+					}
+				}
+			}
+		}
+	}
+	head, _ := jsonl.ReadHead(f.path, headBytes)
+	scan(head, f.size <= headBytes)
+	if f.size > headBytes {
+		tail, _ := jsonl.ReadTail(f.path, tailBytes)
+		scan(tail, true)
+	}
+	m.title = firstNonEmpty(name, event.Truncate(event.OneLine(firstPrompt), titleLen))
+	a.mu.Lock()
+	a.metas[f.path] = m
+	a.mu.Unlock()
+	return m
+}
+
+// running lists live pi processes (cached briefly).
+func (a *Adapter) running() []procscan.Proc {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.procs == nil || time.Since(a.procAt) > a.opts.ProcTTL {
+		a.procs = a.opts.Proc.Find(func(args []string) bool {
+			return procscan.Program(args) == "pi" && !slices.Contains(args, "--version") && !slices.Contains(args, "--help")
+		})
+		a.procAt = time.Now()
+	}
+	return a.procs
+}
+
+// liveByID maps session ids to the pi process that has them open: by --session/--session-id, else
+// by cwd to the newest session of that directory.
+func (a *Adapter) liveByID(files []file) map[string]procscan.Proc {
+	out := map[string]procscan.Proc{}
+	for _, p := range a.running() {
+		if s := procscan.Flag(p.Args, "--session", "--session-id"); s != "" {
+			out[idFromName(s)] = p
+			continue
+		}
+		for _, f := range files { // newest first
+			if m := a.meta(f); m.cwd != "" && filepath.Clean(m.cwd) == filepath.Clean(p.Cwd) {
+				out[m.id] = p
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (a *Adapter) session(f file, m meta, live map[string]procscan.Proc) provider.Session {
+	s := provider.Session{
+		ID: m.id, Provider: Name, Title: m.title, Cwd: m.cwd, Updated: f.mod, Path: f.path,
+		Status: event.SessionIdle, Liveness: provider.Ended, Drive: provider.Drive{Prompt: provider.DriveNone},
+	}
+	if p, ok := live[m.id]; ok {
+		s.Liveness, s.PID = provider.Terminal, p.PID
+		// pi writes a message when it completes: a trailing prompt, tool result or tool call means a
+		// turn is running.
+		if m.lastRole == "user" || m.lastRole == "toolResult" || (m.lastRole == "assistant" && m.lastStop == "toolUse") {
+			s.Status = event.SessionBusy
+		}
+	}
+	return s
+}
+
+func (a *Adapter) Discover(_ context.Context, opts provider.ListOptions) ([]provider.Session, error) {
+	files := a.files()
+	live := a.liveByID(files)
+	var out []provider.Session
+	for _, f := range files {
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+		m := a.meta(f)
+		if opts.Cwd != "" && filepath.Clean(m.cwd) != filepath.Clean(opts.Cwd) {
+			continue
+		}
+		out = append(out, a.session(f, m, live))
+	}
+	return out, nil
+}
+
+func (a *Adapter) find(id string) (file, bool) {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return file{}, false
+	}
+	matches, _ := filepath.Glob(filepath.Join(a.sessionsDir(), "*", "*_"+id+".jsonl"))
+	for _, p := range matches {
+		if fi, err := os.Stat(p); err == nil {
+			return file{path: p, mod: fi.ModTime(), size: fi.Size()}, true
+		}
+	}
+	return file{}, false
+}
+
+func (a *Adapter) Lookup(_ context.Context, id string) (provider.Session, bool, error) {
+	f, ok := a.find(id)
+	if !ok {
+		return provider.Session{}, false, nil
+	}
+	return a.session(f, a.meta(f), a.liveByID(a.files())), true, nil
+}
+
+func (a *Adapter) History(_ context.Context, id string, limit int) ([]provider.HistoryEntry, error) {
+	out := []provider.HistoryEntry{}
+	f, ok := a.find(id)
+	if !ok {
+		return out, nil
+	}
+	lines, _, err := (&jsonl.Tailer{Path: f.path}).Next()
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range lines {
+		var e entry
+		if json.Unmarshal(l, &e) != nil || e.Type != "message" || e.Message == nil {
+			continue
+		}
+		switch e.Message.Role {
+		case "user":
+			if t := e.Message.text(); t != "" {
+				out = append(out, provider.HistoryEntry{Role: "user", Text: t})
+			}
+		case "assistant":
+			for _, b := range e.Message.blocks() {
+				if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+					out = append(out, provider.HistoryEntry{Role: "assistant", Text: b.Text})
+				}
+			}
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func (a *Adapter) Raw(_ context.Context, id string, limit int) ([]any, error) {
+	f, ok := a.find(id)
+	if !ok {
+		return nil, provider.ErrNotFound
+	}
+	lines, err := jsonl.ReadTail(f.path, 8<<20)
+	if err != nil {
+		return nil, err
+	}
+	if limit > 0 && len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	out := make([]any, 0, len(lines))
+	for _, l := range lines {
+		out = append(out, json.RawMessage(l))
+	}
+	return out, nil
+}
+
+func (a *Adapter) Info(_ context.Context) provider.Info {
+	info := provider.Info{Version: a.piVersion()}
+	if files := a.files(); len(files) > 0 {
+		info.Model = a.meta(files[0]).model
+	}
+	return info
+}
+
+// piVersion reads the version of the installed pi package next to the pi executable, if found.
+func (a *Adapter) piVersion() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.version != "" {
+		return a.version
+	}
+	a.version = "Unknown"
+	exe, err := lookPath("pi")
+	if err != nil {
+		return a.version
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	// /usr/lib/node_modules/pi/packages/coding-agent/dist/bundle/cli.js -> packages/coding-agent/package.json
+	for dir := filepath.Dir(exe); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+		b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+		if err != nil {
+			continue
+		}
+		var pkg struct{ Version string }
+		if json.Unmarshal(b, &pkg) == nil && pkg.Version != "" {
+			a.version = pkg.Version
+		}
+		break
+	}
+	return a.version
+}
+
+func (a *Adapter) Follow(_ context.Context, id string) (provider.Follower, error) {
+	f, ok := a.find(id)
+	if !ok {
+		return nil, provider.ErrNotFound
+	}
+	return &follower{a: a, id: id, tail: &jsonl.Tailer{Path: f.path}, parser: NewParser(id)}, nil
+}
+
+func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (string, error) {
+	if req.SessionID != "" {
+		if s, ok, _ := a.Lookup(ctx, req.SessionID); ok && s.Liveness == provider.Terminal {
+			return "", provider.ErrSessionLive
+		}
+	}
+	return "", provider.ErrNotImplemented
+}
+
+func (a *Adapter) Interrupt(context.Context, string) error { return provider.ErrNotImplemented }
+func (a *Adapter) Permission(context.Context, string, string) error {
+	return provider.ErrNotImplemented
+}
+func (a *Adapter) Question(context.Context, string, map[string]string) error {
+	return provider.ErrNotImplemented
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
+}
