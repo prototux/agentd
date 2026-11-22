@@ -62,6 +62,8 @@ type Adapter struct {
 	hmu       sync.Mutex
 	hosts     map[string]*hostedPi
 	wasHosted map[string]bool
+	// hostedUntil: the session file size when its process ended with no follower (see follower).
+	hostedUntil map[string]int64
 }
 
 func New(opts Options) *Adapter {
@@ -86,7 +88,7 @@ func New(opts Options) *Adapter {
 		opts.DefaultCwd, _ = os.UserHomeDir()
 	}
 	return &Adapter{opts: opts, metas: map[string]meta{}, followers: map[string]*follower{},
-		hosts: map[string]*hostedPi{}, wasHosted: map[string]bool{}}
+		hosts: map[string]*hostedPi{}, wasHosted: map[string]bool{}, hostedUntil: map[string]int64{}}
 }
 
 func (a *Adapter) Name() string { return Name }
@@ -484,6 +486,7 @@ func (a *Adapter) Follow(_ context.Context, id string) (provider.Follower, error
 	f := &follower{a: a, id: id, parser: NewParser(id)}
 	a.hmu.Lock()
 	f.skipBacklog = a.wasHosted[id]
+	f.skipUntil = a.hostedUntil[id]
 	a.hmu.Unlock()
 	a.mu.Lock()
 	a.followers[id] = f

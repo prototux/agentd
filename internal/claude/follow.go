@@ -34,8 +34,10 @@ type follower struct {
 	parser *Parser
 
 	backlogDone bool
-	// skipBacklog: the session was hosted earlier in this run, so the hub already has its content.
+	// skipBacklog: the session was hosted earlier in this run, so the hub already has its content:
+	// up to skipUntil (the transcript size when the process ended) when known, else all of it.
 	skipBacklog bool
+	skipUntil   int64
 	liveBusy    bool // a busy status was published from the registry, not from a prompt
 	idleCount   int
 	busyCount   int
@@ -50,11 +52,21 @@ func newFollower(a *Adapter, id string) *follower {
 func (f *follower) Poll(_ context.Context) ([]event.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.a.IsHosted(f.id) || f.skipBacklog {
+	if f.a.IsHosted(f.id) {
 		f.skipBacklog = false
 		f.skip()
 		f.backlogDone = true
 		return nil, nil
+	}
+	if f.skipBacklog {
+		f.skipBacklog = false
+		if f.skipUntil <= 0 {
+			f.skip()
+			f.backlogDone = true
+			return nil, nil
+		}
+		f.skipTo(f.skipUntil) // then publish what came after, below
+		f.parser.closeTurn()
 	}
 	var msgs []event.Message
 	if f.tail == nil {
@@ -128,6 +140,23 @@ func (f *follower) skip() {
 	if f.tail == nil {
 		return
 	}
+	lines, _, _ := f.tail.Next()
+	for _, l := range lines {
+		f.parser.Feed(l)
+	}
+}
+
+// skipTo feeds the transcript up to a file position to the parser without publishing it.
+func (f *follower) skipTo(offset int64) {
+	if f.tail == nil {
+		if p, ok := f.a.path(f.id); ok {
+			f.tail = &jsonl.Tailer{Path: p}
+		}
+	}
+	if f.tail == nil {
+		return
+	}
+	f.tail.Limit = offset
 	lines, _, _ := f.tail.Next()
 	for _, l := range lines {
 		f.parser.Feed(l)

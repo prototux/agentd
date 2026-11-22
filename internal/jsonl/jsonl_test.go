@@ -65,3 +65,23 @@ func TestHeadAndTail(t *testing.T) {
 		t.Fatalf("all %q", all)
 	}
 }
+
+func TestTailerLimitAndReplacedFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "t.jsonl")
+	os.WriteFile(p, []byte("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"), 0o600)
+	tl := &Tailer{Path: p, Limit: 8}
+	if lines, _, _ := tl.Next(); len(lines) != 1 || string(lines[0]) != `{"a":1}` {
+		t.Fatalf("limited read %q", lines)
+	}
+	if lines, _, _ := tl.Next(); len(lines) != 2 {
+		t.Fatalf("rest %q", lines)
+	}
+	// Replaced by a file of the same size: a reset, not a read from the old offset.
+	tmp := p + ".new"
+	os.WriteFile(tmp, []byte("{\"b\":1}\n{\"b\":2}\n{\"b\":3}\n"), 0o600)
+	os.Rename(tmp, p)
+	lines, reset, _ := tl.Next()
+	if !reset || len(lines) != 3 || string(lines[0]) != `{"b":1}` {
+		t.Fatalf("replaced: reset %v, %q", reset, lines)
+	}
+}

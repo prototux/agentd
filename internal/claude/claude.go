@@ -80,6 +80,9 @@ type Adapter struct {
 	hosts   map[string]*hosted // by session id
 	// wasHosted: sessions hosted in this run; the hub has their content from the process output.
 	wasHosted map[string]bool
+	// hostedUntil: for a session whose process ended while no follower existed, the transcript size
+	// then; a later follower skips up to there only and publishes what a terminal wrote after.
+	hostedUntil map[string]int64
 }
 
 func New(opts Options) *Adapter {
@@ -103,13 +106,14 @@ func New(opts Options) *Adapter {
 		opts.DefaultCwd = home
 	}
 	return &Adapter{
-		opts:      opts,
-		reg:       &registry{dir: filepath.Join(opts.Home, "sessions"), proc: opts.Proc, ttl: opts.RegistryTTL},
-		metas:     map[string]meta{},
-		paths:     map[string]string{},
-		followers: map[string]*follower{},
-		hosts:     map[string]*hosted{},
-		wasHosted: map[string]bool{},
+		opts:        opts,
+		reg:         &registry{dir: filepath.Join(opts.Home, "sessions"), proc: opts.Proc, ttl: opts.RegistryTTL},
+		metas:       map[string]meta{},
+		paths:       map[string]string{},
+		followers:   map[string]*follower{},
+		hosts:       map[string]*hosted{},
+		wasHosted:   map[string]bool{},
+		hostedUntil: map[string]int64{},
 	}
 }
 
@@ -563,6 +567,7 @@ func (a *Adapter) Follow(_ context.Context, id string) (provider.Follower, error
 	a.mu.Unlock()
 	a.hmu.Lock()
 	f.skipBacklog = a.wasHosted[id]
+	f.skipUntil = a.hostedUntil[id]
 	a.hmu.Unlock()
 	return f, nil
 }

@@ -340,6 +340,15 @@ func (a *Adapter) hostedEnded(id string) {
 	a.mu.Unlock()
 	if f != nil {
 		f.drain()
+		return
+	}
+	// No follower yet: remember where the process's part ends, so terminal turns after it are shown.
+	if p, ok := a.path(id); ok {
+		if fi, err := os.Stat(p); err == nil {
+			a.hmu.Lock()
+			a.hostedUntil[id] = fi.Size()
+			a.hmu.Unlock()
+		}
 	}
 }
 

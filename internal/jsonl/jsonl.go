@@ -14,12 +14,16 @@ const maxLine = 64 << 20
 
 // Tailer returns the complete lines appended to a file since the previous call.
 type Tailer struct {
-	Path    string
+	Path string
+	// Limit, when above the offset, makes the next Next stop at that file position (a line boundary
+	// the caller knows), then it is cleared.
+	Limit   int64
 	offset  int64
 	partial []byte
 	skip    bool // inside an over-long line, dropping bytes until its newline
 	size    int64
 	modTime int64
+	file    os.FileInfo // identity of the file read so far
 }
 
 // Offset is the file position up to which lines were returned or buffered.
@@ -32,9 +36,11 @@ func (t *Tailer) Next() (lines [][]byte, reset bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if fi.Size() < t.offset {
+	// A file that shrank, or another file under the same name (replaced by a rename), starts over.
+	if fi.Size() < t.offset || (t.file != nil && !os.SameFile(fi, t.file)) {
 		t.offset, t.partial, t.skip, reset = 0, nil, false, true
 	}
+	t.file = fi
 	if fi.Size() == t.offset && fi.ModTime().UnixNano() == t.modTime {
 		return nil, reset, nil
 	}
@@ -49,10 +55,18 @@ func (t *Tailer) Next() (lines [][]byte, reset bool, err error) {
 	}
 	buf := make([]byte, 256<<10)
 	for {
-		n, rerr := f.Read(buf)
+		chunk := buf
+		if t.Limit > t.offset && t.Limit-t.offset < int64(len(chunk)) {
+			chunk = buf[:t.Limit-t.offset]
+		}
+		n, rerr := f.Read(chunk)
 		if n > 0 {
 			t.offset += int64(n)
-			lines = t.split(buf[:n], lines)
+			lines = t.split(chunk[:n], lines)
+		}
+		if t.Limit > 0 && t.offset >= t.Limit {
+			t.Limit = 0
+			break
 		}
 		if rerr == io.EOF {
 			break

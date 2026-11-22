@@ -149,7 +149,8 @@ type follower struct {
 	id          string
 	tail        *jsonl.Tailer
 	parser      *Parser
-	skipBacklog bool // hosted earlier in this run: the hub has the content
+	skipBacklog bool  // hosted earlier in this run: the hub has the content...
+	skipUntil   int64 // ...up to this file size (when the process ended), when known
 }
 
 func (f *follower) ensureTail() bool {
@@ -164,13 +165,22 @@ func (f *follower) ensureTail() bool {
 func (f *follower) Poll(_ context.Context) ([]event.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.a.IsHosted(f.id) || f.skipBacklog {
+	if f.a.IsHosted(f.id) || (f.skipBacklog && f.skipUntil <= 0) {
 		f.skipBacklog = false
 		f.skip()
 		return nil, nil
 	}
 	if !f.ensureTail() {
 		return nil, nil
+	}
+	if f.skipBacklog { // skip the process's part, publish what a terminal wrote after it
+		f.skipBacklog = false
+		f.tail.Limit = f.skipUntil
+		lines, _, _ := f.tail.Next()
+		for _, l := range lines {
+			f.parser.Feed(l)
+		}
+		f.parser = NewParser(f.id) // as drain: the process's turns are over
 	}
 	lines, reset, err := f.tail.Next()
 	if reset {

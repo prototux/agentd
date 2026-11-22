@@ -421,3 +421,37 @@ func TestIdleEndThenResume(t *testing.T) {
 	}
 	untilN(t, h, id, isResult, 2)
 }
+
+// A session hosted with nobody following, then continued in a terminal: a follower created later
+// skips only what the process published and shows the terminal's turn.
+func TestFollowAfterHostedShowsLaterTerminalTurns(t *testing.T) {
+	a, h, root := hostedAdapter(t, Options{IdleTimeout: 50 * time.Millisecond})
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "say hi", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := a.hostedSession(id)
+	until(t, h, id, isResult)
+	<-host.exited
+	p, ok := a.path(id)
+	if !ok {
+		t.Fatal("no transcript")
+	}
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"type":"user","uuid":"u-term","sessionId":"` + id + `","cwd":"` + root + `","message":{"role":"user","content":"typed in the terminal"}}` + "\n")
+	f.Close()
+	h.Touch(ctx, id)
+	prompts := 0
+	for _, e := range h.After(id, 0) {
+		if up, ok := e.Msg.(event.UserPrompt); ok {
+			prompts++
+			if prompts == 2 && up.Text != "typed in the terminal" {
+				t.Fatalf("second prompt %q", up.Text)
+			}
+		}
+	}
+	if prompts != 2 {
+		t.Fatalf("%d prompts in the buffer, want the hosted one and the terminal one", prompts)
+	}
+}

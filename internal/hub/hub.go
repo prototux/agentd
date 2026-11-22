@@ -1,5 +1,5 @@
-// Package hub keeps one message buffer per session (500 messages, monotonic ids shared by all
-// sessions), fans new messages out to /events subscribers and runs the followers that feed the
+// Package hub keeps one message buffer per session (500 messages, monotonic ids per session), fans
+// new messages out to /events subscribers and runs the followers that feed the
 // buffers while someone watches a session.
 package hub
 
@@ -47,7 +47,6 @@ type Hub struct {
 	follower FollowerFunc
 
 	mu       sync.Mutex
-	nextID   int64
 	sessions map[string]*session
 }
 
@@ -55,6 +54,11 @@ type session struct {
 	id string
 
 	// Guarded by Hub.mu.
+	// nextID counts this session's messages. Per session, ids replay the same after a restart: the
+	// transcript parses into the same messages in the same order, so a client sees duplicates of
+	// what it has, and any difference shows as an id it knows with other content (a reset), never
+	// as a second copy under higher ids.
+	nextID    int64
 	entries   []Entry
 	subs      map[*Subscription]struct{}
 	turnStart int64 // id of the message that opened the turn in progress; 0 when idle
@@ -89,6 +93,10 @@ func New(follower FollowerFunc, opts Options) *Hub {
 func (h *Hub) get(id string) *session {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.getLocked(id)
+}
+
+func (h *Hub) getLocked(id string) *session {
 	s := h.sessions[id]
 	if s == nil {
 		s = &session{id: id, subs: map[*Subscription]struct{}{}}
@@ -117,8 +125,8 @@ func (h *Hub) publish(s *session, msgs []event.Message) {
 			h.opts.Log.Error("encode message", "session", s.id, "type", m.Type(), "err", err)
 			continue
 		}
-		h.nextID++
-		e := Entry{ID: h.nextID, Msg: m, JSON: data}
+		s.nextID++
+		e := Entry{ID: s.nextID, Msg: m, JSON: data}
 		h.trackTurn(s, e)
 		s.entries = append(s.entries, e)
 		h.evict(s)
@@ -245,18 +253,25 @@ func (h *Hub) dropLocked(s *session, sub *Subscription) {
 	close(sub.ch)
 	s.watchers--
 	s.lastTouch = time.Now()
+	// A session that never had a message and is not followed (an id no provider knows) is forgotten,
+	// so clients cannot grow the map with made-up ids. One that had messages keeps its id counter.
+	if s.watchers == 0 && s.nextID == 0 && !s.polling && h.sessions[s.id] == s {
+		delete(h.sessions, s.id)
+	}
 }
 
 // Subscribe opens a subscription and returns the current buffer with it, atomically, so nothing is
 // missed or sent twice between the replay and the live messages. It also starts following the session.
 func (h *Hub) Subscribe(ctx context.Context, id string) (*Subscription, []Entry) {
-	s := h.get(id)
+	h.mu.Lock()
+	s := h.getLocked(id)
+	s.watchers++ // counted at once: the session cannot be forgotten while this subscription opens
+	h.mu.Unlock()
 	h.ensureFollowing(ctx, s)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	sub := &Subscription{ch: make(chan Entry, subscriberQueue), h: h, s: s}
 	s.subs[sub] = struct{}{}
-	s.watchers++
 	return sub, append([]Entry(nil), s.entries...)
 }
 
@@ -270,8 +285,9 @@ func (h *Hub) Touch(ctx context.Context, id string) {
 	h.mu.Unlock()
 }
 
-// ensureFollowing creates the follower (first poll synchronous: the backlog is in the buffer when the
-// caller reads it) and starts the polling loop if it is not running.
+// ensureFollowing creates the follower and starts the polling loop if it is not running. Whenever the
+// loop is not running the caller polls once itself, so the buffer holds everything the session wrote
+// (the backlog, or what it wrote while nobody watched) before the caller reads it or a host starts.
 func (h *Hub) ensureFollowing(ctx context.Context, s *session) {
 	s.initMu.Lock()
 	if s.follower == nil && h.follower != nil && time.Since(s.lastRetry) >= h.opts.Retry {
@@ -282,6 +298,13 @@ func (h *Hub) ensureFollowing(ctx context.Context, s *session) {
 			h.opts.Log.Warn("follow session", "session", s.id, "err", err)
 		case ok:
 			s.follower = f
+		}
+	}
+	if s.follower != nil {
+		h.mu.Lock()
+		running := s.polling
+		h.mu.Unlock()
+		if !running {
 			h.pollOnce(ctx, s)
 		}
 	}
