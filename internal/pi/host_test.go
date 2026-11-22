@@ -21,7 +21,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func hostedPiAdapter(t *testing.T) (*Adapter, *hub.Hub, string) {
+func hostedPiAdapter(t *testing.T, configure ...func(*Options)) (*Adapter, *hub.Hub, string) {
 	t.Helper()
 	root := t.TempDir()
 	dir := filepath.Join(root, "pi-agent")
@@ -33,8 +33,12 @@ func hostedPiAdapter(t *testing.T) (*Adapter, *hub.Hub, string) {
 		f, err := a.Follow(ctx, id)
 		return f, err == nil, err
 	}, hub.Options{PollInterval: 10 * time.Millisecond, Retry: time.Millisecond})
-	a = New(Options{Dir: dir, Bin: os.Args[0], HostEnv: []string{"AGENTD_FAKE=pi", "PI_CODING_AGENT_DIR=" + dir},
-		Sink: h, Broker: approval.NewBroker(h), ProcTTL: time.Nanosecond})
+	opts := Options{Dir: dir, Bin: os.Args[0], HostEnv: []string{"AGENTD_FAKE=pi", "PI_CODING_AGENT_DIR=" + dir},
+		Sink: h, Broker: approval.NewBroker(h), ProcTTL: time.Nanosecond}
+	for _, c := range configure {
+		c(&opts)
+	}
+	a = New(opts)
 	t.Cleanup(func() { a.Close(2 * time.Second); h.Close() })
 	return a, h, root
 }
@@ -149,5 +153,35 @@ func TestHostedPi(t *testing.T) {
 	}
 	if r := lastResult(msgs); r.Text != "echo: back" || prompts != 5 {
 		t.Fatalf("result %+v, %d prompts: %s", r, prompts, types(msgs))
+	}
+}
+
+// S8: a dialog the phone leaves unanswered is answered for it after ApprovalTimeout: confirm false,
+// a question cancelled; the cards close with decision "expired" / no answers.
+func TestHostedPiApprovalTimeout(t *testing.T) {
+	a, h, root := hostedPiAdapter(t, func(o *Options) { o.ApprovalTimeout = 100 * time.Millisecond })
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "confirm", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := untilN(t, h, id, isResult, 1)
+	if r := lastResult(msgs); r.Text != "confirmed: false" {
+		t.Fatalf("%+v", r)
+	}
+	expired := false
+	for _, m := range msgs {
+		if pr, ok := m.(event.PermissionResult); ok {
+			expired = pr.Decision == approval.Expired
+		}
+	}
+	if !expired || a.opts.Broker.Pending(id) {
+		t.Fatalf("expired %v: %s", expired, types(msgs))
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "pick", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if r := lastResult(untilN(t, h, id, isResult, 2)); r.Text != "picked: <nil>" {
+		t.Fatalf("%+v", r)
 	}
 }

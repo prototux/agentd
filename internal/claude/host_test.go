@@ -209,6 +209,38 @@ func TestHostedPermissionQuestionInterrupt(t *testing.T) {
 	}
 }
 
+// S8: a hosted request the phone leaves unanswered is denied after ApprovalTimeout, and its card is
+// closed with decision "expired".
+func TestHostedApprovalTimeout(t *testing.T) {
+	a, h, root := hostedAdapter(t, Options{ApprovalTimeout: 100 * time.Millisecond})
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "run bash", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := until(t, h, id, isResult)
+	if r := msgs[len(msgs)-1].(event.Result); r.Text != "denied" {
+		t.Fatalf("%+v", r)
+	}
+	var expired, noted, toldClaude bool
+	for _, m := range msgs {
+		switch m := m.(type) {
+		case event.PermissionResult:
+			expired = m.Decision == approval.Expired && m.ToolName == "Bash"
+		case event.Notification:
+			noted = noted || m.Message == approval.TimeoutMessage(100*time.Millisecond)
+		case event.ToolEnd:
+			toldClaude = toldClaude || strings.Contains(m.Detail.Output, "The phone did not answer within 100ms")
+		}
+	}
+	if !expired || !noted || !toldClaude || a.opts.Broker.Pending(id) {
+		t.Fatalf("expired %v noted %v told %v pending %v: %s", expired, noted, toldClaude, a.opts.Broker.Pending(id), types(msgs))
+	}
+	if err := a.Permission(ctx, id, "", "allow"); err == nil {
+		t.Fatal("late answer accepted")
+	}
+}
+
 func TestResumeAndFork(t *testing.T) {
 	a, h, root := hostedAdapter(t, Options{})
 	ctx := context.Background()

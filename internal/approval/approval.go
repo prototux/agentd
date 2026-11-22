@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"net.prototux/agentd/internal/event"
 	"net.prototux/agentd/internal/ids"
@@ -65,6 +66,9 @@ type Request struct {
 	Questions []event.Question
 	// Note is the notification published when the request ends without an answer from the phone.
 	Note string
+	// Timeout ends the request when the phone has not answered in this long (0: never): Ask then
+	// returns ok false with Decision Expired, and the asker denies the call (S8, hosted sessions).
+	Timeout time.Duration
 }
 
 // Answer is the phone's reply.
@@ -107,7 +111,8 @@ func NewBroker(sink provider.Sink) *Broker {
 	return &Broker{sink: sink, pending: map[string][]*pending{}}
 }
 
-// Ask publishes the request and waits for the phone's answer. ok is false when ctx ends first.
+// Ask publishes the request and waits for the phone's answer. ok is false when ctx ends first, or
+// when req.Timeout passes first: then ans.Decision is Expired and the caller must deny.
 func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
 	p := &pending{ch: make(chan Answer, 1)}
 	b.mu.Lock()
@@ -119,11 +124,20 @@ func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
 	b.mu.Unlock()
 	b.publish(req.SessionID, requestMessage(req))
 
+	var expire <-chan time.Time
+	if req.Timeout > 0 {
+		t := time.NewTimer(req.Timeout)
+		defer t.Stop()
+		expire = t.C
+	}
+	timedOut := false
 	select {
 	case ans = <-p.ch:
 		b.publish(req.SessionID, resultMessage(req, ans))
 		return ans, true
 	case <-ctx.Done():
+	case <-expire:
+		timedOut = true
 	}
 	b.remove(p)
 	// take fills the channel under the lock it removes the request with: after remove, either the
@@ -135,10 +149,35 @@ func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
 	default:
 	}
 	b.publish(req.SessionID, expiredMessage(req))
-	if req.Note != "" {
-		b.publish(req.SessionID, event.Notification{Title: req.ToolName, Message: req.Note})
+	note := req.Note
+	if timedOut {
+		note = TimeoutMessage(req.Timeout)
+	}
+	if note != "" {
+		b.publish(req.SessionID, event.Notification{Title: req.ToolName, Message: note})
+	}
+	if timedOut {
+		return Answer{Decision: Expired}, false
 	}
 	return Answer{}, false
+}
+
+// TimeoutMessage says why a request was denied after Request.Timeout: it is the notification and the
+// reason the agent gets.
+func TimeoutMessage(d time.Duration) string {
+	return "The phone did not answer within " + shortDuration(d) + ", so the request was denied"
+}
+
+// shortDuration prints 30m and 1h instead of 30m0s and 1h0m0s.
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 func (b *Broker) findLocked(session, reqID string) *pending {

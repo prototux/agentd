@@ -41,11 +41,14 @@ type Options struct {
 	Bin         string // "pi"
 	HostEnv     []string
 	IdleTimeout time.Duration
-	DefaultCwd  string
-	Sink        provider.Sink
-	Broker      *approval.Broker
-	Tmux        *inject.Tmux
-	Log         *slog.Logger
+	// ApprovalTimeout denies (confirm false) or cancels a dialog the phone leaves unanswered this long
+	// (0: never).
+	ApprovalTimeout time.Duration
+	DefaultCwd      string
+	Sink            provider.Sink
+	Broker          *approval.Broker
+	Tmux            *inject.Tmux
+	Log             *slog.Logger
 }
 
 type Adapter struct {

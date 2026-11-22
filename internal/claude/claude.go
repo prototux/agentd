@@ -47,13 +47,16 @@ type Options struct {
 	Bin         string        // claude executable ("claude")
 	HostEnv     []string      // extra environment for hosted processes (tests)
 	IdleTimeout time.Duration // end a hosted process idle this long; 0 never
-	DefaultCwd  string        // new sessions without a cwd (even-terminal's config cwd; else home)
-	Sink        provider.Sink
-	Broker      *approval.Broker
-	Hooks       HookState // the hook receiver
-	Stop        *inject.StopQueue
-	Tmux        *inject.Tmux
-	Log         *slog.Logger
+	// ApprovalTimeout denies a permission request or question the phone leaves unanswered this long
+	// (0: never).
+	ApprovalTimeout time.Duration
+	DefaultCwd      string // new sessions without a cwd (even-terminal's config cwd; else home)
+	Sink            provider.Sink
+	Broker          *approval.Broker
+	Hooks           HookState // the hook receiver
+	Stop            *inject.StopQueue
+	Tmux            *inject.Tmux
+	Log             *slog.Logger
 }
 
 // HookState is what the hook receiver knows about terminal sessions.

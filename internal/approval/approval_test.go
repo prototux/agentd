@@ -132,6 +132,49 @@ func TestTimeoutPublishesNote(t *testing.T) {
 	}
 }
 
+// A hosted request the phone leaves unanswered past Request.Timeout ends as Expired: the asker denies.
+func TestRequestTimeout(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	ans, ok := b.Ask(context.Background(), Request{SessionID: "s", ToolName: "Bash", Note: "unused", Timeout: 20 * time.Millisecond})
+	if ok || ans.Decision != Expired {
+		t.Fatalf("%+v %v", ans, ok)
+	}
+	if got := s.types(); len(got) != 3 || got[1] != "permission_result" || got[2] != "notification" {
+		t.Fatalf("%v", got)
+	}
+	if res := s.msgs[1].(event.PermissionResult); res.Decision != Expired {
+		t.Fatalf("%+v", res)
+	}
+	if n := s.msgs[2].(event.Notification); n.Message != "The phone did not answer within 20ms, so the request was denied" {
+		t.Fatalf("%+v", n)
+	}
+	if b.Pending("s") {
+		t.Fatal("left pending")
+	}
+	// Ended by its context before the timeout: not Expired, the asker does not deny on its own.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ans, ok := b.Ask(ctx, Request{SessionID: "s", Kind: Question, Timeout: time.Hour}); ok || ans.Decision == Expired {
+		t.Fatalf("%+v %v", ans, ok)
+	}
+	// Answered in time: the timer does not fire later.
+	go func() {
+		for !b.Pending("q") {
+			time.Sleep(time.Millisecond)
+		}
+		_ = b.Question("q", "", map[string]string{"": "x"})
+	}()
+	if _, ok := b.Ask(context.Background(), Request{SessionID: "q", Kind: Question, Questions: []event.Question{{Question: "Q"}}, Timeout: time.Hour}); !ok {
+		t.Fatal("answer lost")
+	}
+	for d, want := range map[time.Duration]string{30 * time.Minute: "30m", time.Hour: "1h", 90 * time.Second: "1m30s", 10 * time.Second: "10s"} {
+		if got := shortDuration(d); got != want {
+			t.Errorf("%v: %q", d, got)
+		}
+	}
+}
+
 func TestQuestionKeys(t *testing.T) {
 	qs := []event.Question{{Question: "Tea or coffee?", Header: "Beverage"}, {Question: "Sugar?"}}
 	for _, tc := range []struct {

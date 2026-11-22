@@ -662,16 +662,18 @@ func (h *hosted) permission(ctx context.Context, reqID string, req canUseTool) {
 	ar := approval.Request{
 		SessionID: h.sessionID(), Provider: Name, ToolName: req.ToolName, ToolUseID: req.ToolUseID,
 		Input: req.Input, Description: req.Description, Suggestions: req.Suggestions,
-		Note: "Answered elsewhere (a hook, or the turn ended)",
+		Note: "Answered elsewhere (a hook, or the turn ended)", Timeout: h.a.opts.ApprovalTimeout,
 	}
 	if req.ToolName == "AskUserQuestion" {
 		ar.Kind, ar.Questions = approval.Question, approval.Questions(req.Input)
 	}
 	ans, ok := h.a.opts.Broker.Ask(ctx, ar)
-	if !ok {
-		return
+	switch {
+	case !ok && ans.Decision == approval.Expired: // the phone did not answer in time: deny (S8)
+		_ = h.answer(reqID, map[string]any{"behavior": "deny", "message": approval.TimeoutMessage(ar.Timeout)})
+	case ok:
+		_ = h.answer(reqID, PermissionResponse(ar, ans))
 	}
-	_ = h.answer(reqID, PermissionResponse(ar, ans))
 }
 
 // PermissionResponse is the can_use_tool answer for a phone decision.

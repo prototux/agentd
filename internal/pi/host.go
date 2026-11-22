@@ -464,7 +464,8 @@ func (h *hostedPi) armIdle() {
 func (h *hostedPi) dialog(ev rpcLine) {
 	var text string
 	_ = json.Unmarshal(ev.Message, &text)
-	req := approval.Request{SessionID: h.id, Provider: Name, ToolName: ev.Title, ToolUseID: ev.ID, Note: "The dialog closed before an answer"}
+	req := approval.Request{SessionID: h.id, Provider: Name, ToolName: ev.Title, ToolUseID: ev.ID,
+		Note: "The dialog closed before an answer", Timeout: h.a.opts.ApprovalTimeout}
 	switch ev.Method {
 	case "confirm":
 		req.Description, req.Input = text, map[string]any{"message": text}
@@ -496,13 +497,17 @@ func (h *hostedPi) dialog(ev rpcLine) {
 			h.mu.Unlock()
 		}()
 		ans, ok := h.a.opts.Broker.Ask(ctx, req)
-		if !ok {
-			return
-		}
 		resp := map[string]any{"type": "extension_ui_response", "id": ev.ID}
-		if ev.Method == "confirm" {
+		switch {
+		case !ok && ans.Decision == approval.Expired && ev.Method == "confirm": // the phone did not answer in time (S8)
+			resp["confirmed"] = false
+		case !ok && ans.Decision == approval.Expired:
+			resp["cancelled"] = true
+		case !ok:
+			return
+		case ev.Method == "confirm":
 			resp["confirmed"] = ans.Allowed()
-		} else {
+		default:
 			resp["value"] = ans.Answers[req.Questions[0].Question]
 		}
 		_ = h.send(resp)

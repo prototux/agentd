@@ -112,11 +112,11 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	tmux := &inject.Tmux{}
 	receiver := &hooks.Receiver{Secret: secret, Broker: broker, Stop: stopQueue, Sink: h, Wait: s.HookWait, Log: log}
 	ca := claude.New(claude.Options{
-		Home: s.ClaudeHome, Bin: s.ClaudeBin, IdleTimeout: s.HostedIdle, DefaultCwd: s.Cwd,
+		Home: s.ClaudeHome, Bin: s.ClaudeBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
 		Sink: h, Broker: broker, Hooks: receiver, Stop: stopQueue, Tmux: tmux, Log: log,
 	})
 	pa := pi.New(pi.Options{
-		Dir: s.PiDir, Bin: s.PiBin, IdleTimeout: s.HostedIdle, DefaultCwd: s.Cwd,
+		Dir: s.PiDir, Bin: s.PiBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
 		Sink: h, Broker: broker, Tmux: tmux, Log: log,
 	})
 	receiver.Hosted = ca.IsHosted

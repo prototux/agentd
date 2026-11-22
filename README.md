@@ -28,3 +28,8 @@ for a terminal session), `fork:true`, `force:true`. `/sessions` and `/status` re
 
 `GET /api/sessions` without `?provider=` merges the providers of `--session-providers` (comma list, default
 `claude,pi`; env `AGENTD_SESSION_PROVIDERS`); `?provider=` still picks any one.
+
+Hosted sessions: a permission request or question the phone leaves unanswered for `--approval-timeout` (default
+`30m`, `0` = never) is denied (Claude Code gets a deny saying the phone did not answer; pi's confirm gets
+`false`, its other dialogs are cancelled) and its card closes with `permission_result` decision `expired`.
+Terminal sessions keep `--hook-wait`.
