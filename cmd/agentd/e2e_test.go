@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/config"
-	"net.prototux/agentd/internal/hooks"
-	"net.prototux/agentd/internal/testutil/fakeclaude"
-	"net.prototux/agentd/internal/testutil/fakepi"
+	"github.com/prototux/agentd/internal/config"
+	"github.com/prototux/agentd/internal/hooks"
+	"github.com/prototux/agentd/internal/testutil/fakeclaude"
+	"github.com/prototux/agentd/internal/testutil/fakepi"
 )
 
 func TestMain(m *testing.M) {

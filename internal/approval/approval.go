@@ -26,9 +26,9 @@ import (
 	"sync"
 	"time"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/ids"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // Kind tells a tool permission from a question (AskUserQuestion, a pi select dialog).

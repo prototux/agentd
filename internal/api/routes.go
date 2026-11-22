@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"time"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 const (

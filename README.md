@@ -1,13 +1,16 @@
 # agentd
 
+[![ci](https://github.com/prototux/agentd/actions/workflows/ci.yml/badge.svg)](https://github.com/prototux/agentd/actions/workflows/ci.yml)
+
+
 Drop-in replacement for even-terminal (same API, token and port) that also follows and drives Claude Code and pi
-sessions running in a terminal. Design: `../docs/server-design.md`; observed protocols: `../docs/server-protocols.md`;
-decisions: `../docs/decisions.md`.
+sessions running in a terminal. Design: `docs/server-design.md`; observed protocols: `docs/server-protocols.md`;
+decisions: `docs/decisions.md`.
 
 Status: follows every session, hosts new and ended sessions (Claude Code headless stream-json, pi rpc), and
 delivers phone prompts to terminal sessions through tmux, Claude Code's inbox socket or the Stop hook. Permission
 requests and questions reach the phone from hosted sessions and, once the hooks are installed, from terminal
-sessions. Choices: `../docs/decisions.md` ("agentd driving").
+sessions. Choices: `docs/decisions.md` ("agentd driving").
 
 ```sh
 go build -o agentd ./cmd/agentd          # on the workstation: through ~/.cache/amtest/heavy.sh
@@ -60,3 +63,20 @@ loginctl enable-linger "$USER"                            # optional: keep it ru
 ```
 
 To go back: `systemctl --user disable --now agentd`, `~/.local/bin/agentd hooks uninstall`, start even-terminal.
+
+## Install
+
+- **Release binary** (Linux amd64/arm64, static): download `agentd-linux-<arch>` and `SHA256SUMS` from the
+  [releases](https://github.com/prototux/agentd/releases), check with `sha256sum -c --ignore-missing SHA256SUMS`,
+  then `install -m 0755 agentd-linux-amd64 ~/.local/bin/agentd`.
+- **From source**: `go install github.com/prototux/agentd/cmd/agentd@latest` (Go 1.27).
+- **Container** (`ghcr.io/prototux/agentd`): for trying the API only. agentd follows sessions through the host's
+  `~/.claude`, `~/.pi`, `/proc` and tmux, so a real setup runs the binary directly.
+
+Then see "Install as a service" above, and pair the phone with `agentd pair | qrencode -t ansiutf8`.
+The Android client is [remote-agents](https://github.com/prototux/remote-agents).
+
+## Licence
+
+GPL-3.0-or-later. agentd speaks even-terminal's network protocol and was written from its protocol description
+only; it contains no even-terminal code and is not affiliated with Even Realities, Anthropic or the pi authors.

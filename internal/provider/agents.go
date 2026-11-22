@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"net.prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/event"
 )
 
 // ErrAgentNotFound answers an agentId the session does not have.

@@ -15,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"net.prototux/agentd/internal/ids"
-	"net.prototux/agentd/internal/procscan"
+	"github.com/prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/procscan"
 )
 
 // SessionPrefix names the tmux sessions that "agentd claude|pi" creates.

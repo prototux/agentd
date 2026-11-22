@@ -4,9 +4,9 @@ import (
 	"reflect"
 	"testing"
 
-	"net.prototux/agentd/internal/claude"
-	"net.prototux/agentd/internal/pi"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/claude"
+	"github.com/prototux/agentd/internal/pi"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 func TestServedProviders(t *testing.T) {

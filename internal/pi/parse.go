@@ -7,8 +7,8 @@ import (
 	"strings"
 	"sync"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/jsonl"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/jsonl"
 )
 
 const maxOutput = 4096

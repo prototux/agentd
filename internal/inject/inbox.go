@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	"net.prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/ids"
 )
 
 // Inbox posts a prompt to a Claude Code session's cross-session inbox socket (2.1.280, on by

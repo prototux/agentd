@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/event"
 )
 
 // record is the part of a transcript line agentd reads (docs/server-protocols.md §1).

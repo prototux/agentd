@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"net.prototux/agentd/internal/approval"
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/inject"
-	"net.prototux/agentd/internal/jsonl"
-	"net.prototux/agentd/internal/procscan"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/approval"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/jsonl"
+	"github.com/prototux/agentd/internal/procscan"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // Name is the provider name.

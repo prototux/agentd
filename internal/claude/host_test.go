@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/approval"
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/inject"
-	"net.prototux/agentd/internal/procscan"
-	"net.prototux/agentd/internal/provider"
-	"net.prototux/agentd/internal/testutil/fakeclaude"
+	"github.com/prototux/agentd/internal/approval"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/procscan"
+	"github.com/prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/testutil/fakeclaude"
 )
 
 func TestMain(m *testing.M) {

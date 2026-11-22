@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/event"
 )
 
 // Liveness says whether a session has a live process and who runs it.

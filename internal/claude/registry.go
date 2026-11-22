@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/procscan"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/procscan"
 )
 
 // RegEntry is one live session in Claude Code's registry, ~/.claude/sessions/<pid>.json (observed in

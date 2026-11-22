@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/ids"
 )
 
 // LoadSecret reads the hook secret file; with create, a missing file is made (0600, 32 random bytes).

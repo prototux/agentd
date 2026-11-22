@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // sseWriteTimeout bounds one write to an SSE client.

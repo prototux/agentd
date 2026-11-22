@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"net.prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/ids"
 )
 
 // The relay and the receiver prove to each other that they hold the hook secret without sending it:

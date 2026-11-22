@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 const token = "0123456789abcdef0123456789abcdef"

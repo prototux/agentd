@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/approval"
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/provider"
-	"net.prototux/agentd/internal/testutil/fakepi"
+	"github.com/prototux/agentd/internal/approval"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/testutil/fakepi"
 )
 
 func TestMain(m *testing.M) {

@@ -23,15 +23,15 @@ import (
 	"syscall"
 	"time"
 
-	"net.prototux/agentd/internal/api"
-	"net.prototux/agentd/internal/approval"
-	"net.prototux/agentd/internal/claude"
-	"net.prototux/agentd/internal/config"
-	"net.prototux/agentd/internal/hooks"
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/inject"
-	"net.prototux/agentd/internal/pi"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/api"
+	"github.com/prototux/agentd/internal/approval"
+	"github.com/prototux/agentd/internal/claude"
+	"github.com/prototux/agentd/internal/config"
+	"github.com/prototux/agentd/internal/hooks"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/pi"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/procscan"
+	"github.com/prototux/agentd/internal/procscan"
 )
 
 // fakeStat writes /proc/<pid>/stat with a parent pid, a process group, a controlling terminal and

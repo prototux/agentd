@@ -1,0 +1,320 @@
+# agentd decisions
+
+Owner decisions (S1-S11) and implementation choices, carried over from the Remote Agents monorepo where agentd
+started (2026-11-22). Paths like `server/...` refer to this repository root.
+
+## Server (agentd), owner decisions 2026-11-22
+
+Trigger: even-terminal cannot see Claude Code sessions it did not start, reports them `idle`, and a prompt to
+one starts a second Claude process resuming the same transcript (a fork; observed with session bd72f82f).
+
+| # | Topic | Decision |
+|---|---|---|
+| S1 | Approach | Own server in Go, single binary, **drop-in replacement** for even-terminal: same API, port 3456, same token (read from `~/.even-terminal/config.json`). Tested side by side on 3457 first; even-terminal is stopped only with the owner's go-ahead. |
+| S2 | Hooks | Install HTTP hooks in the global `~/.claude/settings.json`, **fail-open** (server down or phone silent → Claude Code behaves as today), via `agentd hooks install|uninstall` with a backup. |
+| S3 | Prompts into terminal sessions | All three: tmux (wrapper `agentd claude|pi` starts the agent in tmux), Claude Code's cross-session inbox socket, and Stop-hook delivery of queued messages. |
+| S4 | Agents in v1 | Claude Code and pi. Adapter interface ready for Codex, opencode, Hermes (not installed, untestable). |
+| S5 | Provenance | Written from `even-terminal-api.md` and observed wire behaviour only; no even-terminal code read or copied. |
+
+## agentd core (step 1), implementation choices (2026-11-22)
+
+Follow-only: discovery, liveness, transcript tail and the full even-terminal API surface; no hooks, hosting or
+injection yet. Built on the spike findings (`server-protocols.md`), which correct the design where they differ.
+
+- **Layout**: `server/` module `net.prototux/agentd`, Go 1.27, stdlib only. Packages as in the design plus
+  `internal/jsonl` (tail of files being appended to: complete lines only, partial last line buffered,
+  truncation restarts). `internal/procscan` reads `/proc` (argv, cwd, start time); helpers whose `comm` is
+  `claude` (ugrep) are excluded by matching argv, and pi is found as `node …/pi`.
+- **Adapter interface** (`internal/provider`): Discover, Lookup, Follow (a `Follower` with `Poll`), History, Raw,
+  Info, Prompt, Interrupt, Permission, Question. The registry maps `claude-sync` to `claude` and knows `codex` as
+  accepted-but-unsupported. A lookup tries the provider the client named first, then the others.
+- **Liveness, Claude**: the session registry `~/.claude/sessions/<pid>.json` first (status `busy|idle|waiting`
+  → `busy|idle|awaiting`), validated by pid + `procStart` against `/proc/<pid>/stat` field 22 so stale files
+  after a crash do not count. Fallback for claude processes the registry does not list: `--resume`/`--session-id`
+  argument, else cwd → newest transcript of that project (busy if written in the last 30 s). pi: `/proc` only
+  (`--session` argument or cwd → newest session file); busy when the last entry is a prompt, a tool result or a
+  tool call.
+- **drive** is `none` and `canApprove` false for every session in this step. `POST /prompt` to a terminal session
+  answers 409 `session_live`, also with `force`/`fork` (never fork until the owner decides how); every other
+  driving call answers 501 `driving not implemented yet` after the usual 400/404 checks.
+- **Buffer**: ids are one monotonic counter per session (changed in the review fixes below; first one counter
+  for all sessions). 500 messages
+  per session, but the start of a turn in progress is kept (up to 2 500) so a client joining mid-turn sees it.
+  A subscriber more than 1 024 messages behind is dropped; it reconnects and replays.
+- **Following**: the first `/events` or `/messages` of a session parses its whole transcript into the buffer
+  (the last 500 messages stay), then polls every 500 ms; it stops 60 s after the last watcher, and the follower
+  (file offset and parser state) is kept so a session is never replayed twice under new ids.
+- **Turns from transcripts**: a prompt opens a turn; `turn_duration` (TUI), an interrupt, the next prompt, or the
+  registry saying idle for two polls without new lines closes it (-p sessions write no turn marker). Turn end is a
+  synthesized `result` (text = last assistant text block, tokens counted once per `message.id`, no cost:
+  transcripts carry none) then `status idle`. The registry also turns busy periods without a prompt (compaction,
+  a peer message) into status events. Peer messages, Stop-hook feedback and background-task notices are shown as
+  `notification`s; slash commands as their `/name args` prompt; `<local-command-…>` output is skipped.
+  `running_stats` every 10 s while a followed turn runs. `task_progress` from TodoWrite (older Claude Code) and
+  TaskCreate/TaskUpdate (input shapes not verified yet).
+- **/sessions** merges all providers newest first, limit 10 by default (applied after the merge), and adds
+  `liveness`, `drive`, `canApprove`. Titles: Claude's `ai-title`, else the first prompt cut to 64 characters
+  (as even-terminal); pi's `session_info` name, else the first prompt.
+- **/info**: account from `~/.claude.json` `oauthAccount` (`organizationType` without `claude_` as
+  `subscriptionType`); `model` and `version` are the last used, read from the newest transcripts (even-terminal
+  0.10.4 reports the Claude Code version as `version`, observed). `extra.expose`: `off` (LAN), `tailscale`,
+  `other` (interface or address). Added `server: {name: "agentd", version}`.
+- **Observed even-terminal shapes kept**: `/messages` for an unknown session answers 200 with `provider: null`;
+  `/sessions/:id/history` answers `{"history":[]}` for an unknown id and its `limit` counts entries (user and
+  assistant text blocks), capped at 10; error texts `Missing 'sessionId'`, `Missing 'text' field`,
+  `Missing 'sessionId' query parameter`, `Session not found`, `Unsupported provider "x". Supported providers: …`.
+  Changed: an unknown `/api` route answers JSON 404 instead of an HTML page; `/update-check` makes no network call
+  (`newestVersion` and `updateAvailable` null).
+- **codex**: `/sessions?provider=codex` answers 200 `{sessions:[], error}` (even-terminal's failure shape),
+  `/info?provider=codex` 501 `{"error":{"code":"provider_unsupported",…}}`, every other route 501.
+- **Config**: token `BRIDGE_TOKEN` > config `token`; agentd refuses to start without one (even-terminal would make
+  a per-process token nobody can read). Port flag > `PORT` > config > 3456. Network mode from flags
+  (`--lan`, `--tailscale`, `-i/--interface/--if`, `--listen`, `--loopback`, mutually exclusive) or the config;
+  config `expose` mode serves loopback only (no tunnels). Loopback is always served.
+- **Not in this step**: hooks, hosted processes, inbox/tmux/Stop-hook delivery, TLS flags, agentd's own config
+  file, tmux pane detection.
+
+## agentd driving (step 2), implementation choices (2026-11-22)
+
+Hosting, hooks and terminal delivery, on the formats verified in `server-protocols.md`. Choices marked
+**(owner)** settle an open spike question provisionally and are easy to change.
+
+- **Packages**: `internal/approval` (pending permissions and questions, shared by hosted processes and the hook
+  receiver; the design had them in `hooks`), `internal/hooks` (receiver, relay, settings installer),
+  `internal/inject` (tmux, inbox, Stop-hook queue), `internal/ids`, `internal/testutil/fake{claude,pi}`
+  (scripted agents; a test binary re-executes itself as one, so no model runs in tests).
+- **Hook transport (owner)**: every hook is a command hook, `'<agentd>' hooks relay --port N --timeout S`.
+  SessionStart cannot be an HTTP hook, and the relay reads the secret from `~/.config/agentd/hook-secret`
+  (0600, created by `hooks install` or `serve`; a file others can read is refused), so the secret is not in the
+  0644 settings.json and terminals need no environment variable. The relay always exits 0 (fail open). Our
+  entries are recognised by a command hook running `<…agentd…> hooks relay`; install replaces them
+  (idempotent), uninstall removes only them, the file keeps its key order and indentation and is backed up to
+  `settings.json.agentd-backup-<UTC time>` before any change. The settings path defaults to
+  `~/.claude/settings.json` and `--settings` overrides it. Receiver: `/hooks/claude` on the API port, loopback
+  peers with the secret only, outside the token check.
+- **Terminal permissions**: PermissionRequest waits for the phone up to `--hook-wait` (120 s; hook timeout
+  wait + 15 s) while the terminal dialog stays usable; no phone answer, or Claude Code dropping the call → `{}`
+  and a notification. Sessions agentd hosts get `{}` at once (their stdio host asks), so nothing is asked twice.
+  `allowAlways` is offered only when Claude sent `permission_suggestions`, which go back as
+  `updatedPermissions` (documented, not verified live). **(owner)** AskUserQuestion in hooked terminal sessions is
+  answered from the phone (`updatedInput.answers`), as the spike verified. `canApprove` is true for a terminal
+  session once it has called a hook (until SessionEnd).
+- **Hosted Claude**: `claude -p --input-format stream-json --output-format stream-json --include-partial-messages
+  --verbose --permission-prompt-tool stdio` plus `--session-id <new uuid>` / `--resume <id>` /
+  `--resume <id> --fork-session`, `--model` when `/prompt` has `model`. One turn at a time: agentd queues later
+  prompts (notification "Queued") and sends the next on `result`; interrupt is the `interrupt` control request
+  and also drops the queue and cancels pending approvals. Hosted approvals are denied after
+  `--approval-timeout` (S8, below). `costUsd` is the turn's increase of the cumulative `total_cost_usd`; `num_turns:0` task-notification
+  results (stale background tasks after `--resume`) are ignored. The process runs in its own process group with
+  the parent session's `CLAUDE*` session variables removed (agentd may be started from a Claude Code shell).
+  An idle process is ended after `--hosted-idle` (30 min; 0 = never) by closing stdin, which also ends its
+  background tasks; the next prompt resumes it. Shutdown closes stdin, then SIGTERMs the group after 5 s.
+- **Ids**: a new session gets a random UUID; a fork's id comes from `system/init` (up to 60 s) and `/prompt`
+  returns it. `force:true` never hosts a terminal session (S8, below); `fork:true` never
+  touches the original.
+- **No double display**: while a session is hosted its process output is the source and the transcript
+  follower only advances its offset; when the process ends the follower catches up silently, and a follower
+  created later for a session hosted in this run skips the backlog (the buffer already has it). Resuming loads
+  the history into the buffer first.
+- **Terminal delivery** (`drive`): tmux pane (found by walking the agent's parent pids to a `pane_pid`, any
+  pane of the user's default tmux server), else the inbox socket (registry `messagingSocketPath` + peer token
+  from `<pid>.<hash>.key`), else the Stop-hook queue (only while a turn runs, since an idle session's Stop hook
+  does not fire), else `none` → 409 `session_live` as before. **(owner)** The inbox is used even though Claude
+  sees the text as another session's message; tmux comes first because it delivers the user's words. A client
+  can pick a method with the `drive` body field (agentd extension). tmux refuses while the session is
+  `awaiting` (keys would answer the dialog); one line goes as `send-keys -l` + Enter, several lines as a
+  bracketed paste (`paste-buffer -p`). Interrupt of a terminal session: Escape in its pane, else 409.
+- **Errors**: 400 for "No permission pending", "No question pending", a decision not offered, a bad `cwd`; 409
+  `session_live` for a method a live session does not offer.
+- **pi**: `pi --mode rpc` with `--session-id <uuid>` (new), `--session <file>` (resume), `--fork <file>
+  --session-id <uuid>` (fork); one prompt at a time, `abort`, `agent_settled` ends the turn (aborted →
+  "Interrupted by user"). Extension dialogs go to the phone (confirm → permission, select/input/editor →
+  question) within the dialog's timeout. **(owner)** agentd ships no approval extension, so hosted pi runs tools
+  without asking, as pi does in a terminal.
+- **Wrappers**: `agentd claude|pi [args]` creates a detached tmux session `agentd-<program>-<6 hex>` in the
+  current directory running the agent directly (arguments unchanged, verified) and `exec`s `tmux attach`; inside
+  tmux it just execs the agent. If a tmux server already runs, the session gets that server's environment, not
+  the calling shell's (tmux behaviour).
+- **Not in this step**: TLS flags, agentd's own config file, a pi approval extension, answering terminal
+  questions by keys, Codex.
+
+## agentd review fixes (2026-11-22)
+
+Fixes from the security and correctness review of steps 1-2. Choices inside the agreed design; the ones marked
+**(owner)** change wire behaviour additively and are easy to revert.
+
+- **Request ids (owner)**: every pending permission/question has an id, its `toolUseId` (the agent's, the
+  matching PreToolUse's for hook calls, or `agentd_<hex>`). `/permission-response` and `/question-response`
+  accept an optional `toolUseId`; without it only a lone pending request of that kind is answered. Several
+  pending, or an id no longer pending, answer `409 {"error", "code":"request_not_pending"}`. A request that
+  ends unanswered publishes `permission_result` with decision `expired` (or `question_answer` with no
+  answers); results carry `toolUseId`. The app sends the id from the sheet and the notification actions and
+  matches results by it. Rejected: answering the newest (what clients show) without an id, since a stale tap
+  would still reach a newer request. Also refused (409) without an id (2026-11-22, review of S8): a request
+  that opened after another of the same session and kind ended unanswered less than 1 min ago (the card a
+  legacy client may still show, a tap that crossed the timeout) or was answered less than 2 s ago (a repeated
+  tap). Cost: a client that never sends ids waits up to a minute after an expiry or interrupt to answer the
+  next request of that session from the phone.
+- **Message ids per session**: the same transcript replays under the same ids after a restart, so clients see
+  duplicates or a known id with other content (their reset signal), never a second copy under higher ids.
+  Rejected: an epoch field in `/info` and messages (needs a client change for every client).
+- **tmux delivery** is refused while the broker holds a request, while the hook receiver saw a PermissionRequest
+  whose tool call has not finished, while the registry read without cache says waiting, and for sessions neither
+  the registry nor the hooks report on. A pane counts only when the agent's controlling tty is the pane's and its
+  process group is the foreground group. Text goes as `send-keys -l -- <text>` with a trailing `;` escaped.
+- **Liveness without a registry**: every session of the directory written since an unnamed process started is
+  live; only one process with one such session is an exact match (pid, pane, tmux). The rest are live with drive
+  `none`, so `/prompt` answers 409 unless `force`.
+- **Hook auth**: the relay never sends the secret; it signs `v1 <ts> <nonce> HMAC(secret, req…body)` and prints an
+  answer only with a valid `X-Agentd-Reply` HMAC. The receiver refuses stale (±5 min) or replayed calls and calls
+  with `Forwarded`/`X-Forwarded-For`/`X-Real-IP`. `hooks install` warns when agentd does not answer on the port.
+- **Stop-hook queue**: entries expire after 30 min and are dropped on SessionEnd (notification "Not delivered");
+  queueing without an explicit `drive` is refused when the registry says idle.
+- **Hosted processes**: unregistered before `exited` closes; the idle timer marks closing under its lock;
+  `WaitDelay` 5 s; `BRIDGE_TOKEN`, `PORT`, `EVEN_ALLOW_CORS` removed from their environment.
+- **Bounds**: session ids must match `[A-Za-z0-9][A-Za-z0-9_-]{0,127}` (no glob patterns); `/history` reads from the
+  end; SSE writes have a 30 s deadline; hub entries for unknown ids are forgotten with their last watcher.
+- **settings.json**: written without HTML escaping, through symlinks, and not at all when the file changed
+  between read and rename.
+- **Open (owner)**: `/sessions` without `?provider=` still merges claude and pi; NothingEven never sends the
+  parameter and was built against single-provider lists. Options: default to the configured provider (merged only
+  with `?provider=all`), or keep the merge after checking NothingEven tolerates `provider:"pi"`.
+
+## agentd after review, owner decisions 2026-11-22
+
+| # | Topic | Decision |
+|---|---|---|
+| S6 | `/sessions` without `?provider=` | Merge Claude and pi by default, **configurable** (which providers the unfiltered list includes). `?provider=` still filters. |
+| S7 | Terminal sessions | Keep all three: AskUserQuestion answered from the phone through the PermissionRequest hook; inbox delivery (after tmux); Stop-hook delivery (last). |
+| S8 | Hosted safety | Permission requests and questions in hosted sessions are **denied after a timeout** (default 30 min, configurable); hosted pi loads an **approval extension** so tools ask the phone; `force:true` **never** hosts a session that is live in a terminal (409 `session_live`); the additive wire extensions (toolUseId, 409 `request_not_pending`, decision `expired`, per-session ids) are accepted. |
+| S9 | Cutover | Now: install the hooks (with backup), stop even-terminal, run agentd on port 3456 as a systemd user service. |
+| S10 | Defaults accepted | Hook secret through `agentd hooks relay` (0600 file, not in settings.json); refuse to start without a token; network mode `expose` refuses to start; `/info` unchanged; app skips the resume warning when even-terminal already hosts the session, no "force" button, shows when a terminal session's approvals can't reach the phone. |
+
+### Implemented (2026-11-22)
+
+- **S6**: `--session-providers` (comma list, default `claude,pi`; env `AGENTD_SESSION_PROVIDERS`, flag wins) sets
+  what `/sessions` merges without `?provider=`. Names are checked at start against the served adapters (aliases
+  allowed, `claude-sync` counts as `claude`); an unknown or planned one (`codex`) stops `agentd serve` with exit 2
+  rather than giving a silently empty list. Rejected: checking per request (the error would reach the phone).
+- **S8 timeout**: `--approval-timeout` (default `30m`, `0` = never) is a field of the approval request, not a
+  context deadline, so a host can tell "timed out: deny" from "cancelled elsewhere: say nothing". On expiry the
+  broker publishes `permission_result` decision `expired` (or an empty `question_answer`) and a notification
+  "The phone did not answer within 30m, so the request was denied"; Claude gets a `can_use_tool` deny with that
+  message, pi gets `confirmed:false` (other dialogs `cancelled:true`). Terminal hook waits keep `--hook-wait`.
+- **S8 pi extension**: `server/internal/pi/approval-extension.ts`, embedded with `go:embed`, written to
+  `~/.config/agentd/pi-approval.ts` (dir 0700, file 0600, temp file + rename, rewritten when the bytes differ)
+  before every hosted pi start and passed with `-e`. Hook `tool_call` (pi `extensions.md`) on every tool
+  except the read-only `read`, `grep`, `find`, `ls`, `tool_search` and `codemode` (its nested calls fire
+  `tool_call` again): an allowlist, so MCP tools, extension tools and later built-ins ask too (review of S8;
+  rejected: trusting MCP `readOnlyHint`, which pi says is not verified). `ctx.ui.confirm(<tool>, <command or
+  path for bash/powershell/write/edit, else the input as JSON>, {signal})`; anything but a confirm blocks the
+  call (`{block:true, reason}`), as does a missing UI. agentd reads the title back as the tool name and the
+  message as `command`/`path` or the input, so the phone shows it like a Claude tool call. A hosted pi refuses
+  to start when the file cannot be written, when the path is not absolute (no HOME), or when its folder belongs
+  to another user (a looser mode is set back to 0700; a symlink in place of the file is replaced). Liveness: the
+  extension sets status `agentd-approval` on `session_start`; agentd sends no prompt before it and ends a pi
+  that has not sent it within 15 s, and ends a hosted pi on an `extension_error` from this extension (pi
+  itself logs extension errors and goes on). Checked with real pi 1.5.0 and a scripted model: the marker
+  arrives at startup, bash asks, read does not, an abort during the confirm raises no `extension_error`.
+  Terminal pi (`agentd pi`) does not load it.
+- **S8 force**: `provider.Hostable`: `terminal` is never hosted (409 `session_live` with or without force),
+  `unknown` only with force, `ended`/`hosted` always. `fork` is unchanged. No adapter reports `unknown` yet.
+- **S9**: `server/contrib/agentd.service` (user unit, `%h/.local/bin/agentd serve`, `Restart=on-failure`,
+  `RestartPreventExitStatus=2` so a configuration error fails the unit instead of restarting forever,
+  `After=network-online.target`, PATH with `~/.local/bin`, no flags or secrets); steps in `server/README.md`
+  "Install as a service". Not installed.
+- **Open**: S10 says network mode `expose` refuses to start; `config.Parse` still maps it to loopback.
+
+## Cutover done (2026-11-22, 20:2x)
+
+even-terminal stopped by the owner. agentd runs as the systemd user unit `agentd` (`~/.local/bin/agentd serve`,
+interface enp0s3 + loopback, port 3456, token from `~/.even-terminal/config.json`). Hooks installed in
+`~/.claude/settings.json` (backup `settings.json.agentd-backup-20261122T192636Z`; the owner's PreToolUse hook kept).
+Verified: Remote Agents' live test on 10.0.2.15:3456; a real Claude TUI in tmux driven end to end (prompt in via
+tmux, Bash permission request out through the hook, allow from the API, command ran, result emitted).
+Rollback: `systemctl --user disable --now agentd`, `agentd hooks uninstall`, start `even-terminal` again.
+
+## Subagents and workflows (owner decision S11, 2026-11-22)
+
+Owner: show subagents and workflows (ultracode) with **live progress and full transcripts**. Implementation
+choices (additive API, decided inside S11):
+- Sources: `<session>/subagents/agent-<id>.jsonl` + `.meta.json` (agentType, description, toolUseId, model,
+  workflowPhase); `<session>/subagents/workflows/<runId>/journal.jsonl` (launched / started{agentId,label,phase}
+  / result) and its `agent-*.jsonl`; `<session>/workflows/<runId>.json` (name, summary, phases, status, totals).
+  Hosted sessions write the same files, so one follower serves both.
+- New event types `agent_update` and `workflow_update` are sent only to `/events` clients passing `agents=1`
+  (the Even app never sees unknown types). `GET /api/sessions/:id/agents` lists them; `/events` and
+  `/messages` with `agentId=` stream one agent's transcript in the usual vocabulary, read-only.
+- `permission_request` / `user_question` from a subagent carry an optional `agentId` (and label when known).
+
+Implemented in agentd (2026-11-22, server only; the app is a separate step). Choices made inside S11:
+- Agent updates are a **separate channel**, not ring-buffer messages: state (latest wins), sent to `agents=1`
+  clients as the full current state on connect and then per change, polled at most once a second per session
+  (which coalesces a busy agent to one update per second). Rejected: buffering them with ids and filtering at
+  write time, which would leave id gaps for the Even app and let one busy workflow evict the session's real
+  messages from its 500-entry buffer. The SSE frame carries an empty `id:` field: by the SSE spec the last event id
+  carries over to events without one, so a reader would otherwise give it the previous message's id.
+- Agent transcripts are hub streams of their own (`<session>/<agent>` key, own ids), dropped with their
+  buffer after the grace period; the tracker keeps a per-agent summary only, capped at 256 agents and 64 runs.
+- State rules: workflow agent done at its journal `result`; Agent tool subagent done at a final `end_turn`
+  answer; failed when its run ended without its result, or when the session has no process and nothing moved
+  for 45 min (longer than a capped 30 min build). Revised after review (2026-11-22, see below): also from the
+  parent side, and bounded while the session lives. The run's summary file overrides counts once it exists; the
+  script file name gives the run's name before.
+- Not verified on real data: `agent_id` in hook input from a subagent and the hosted `can_use_tool` mapping
+  (both from the docs; no capture yet).
+- Checked on the owner's session (agentd built from this tree on 127.0.0.1:3458, read-only): `/agents` lists
+  the Agent tool subagent and the runs agentd-build (8/8 done, 594 tool calls) and agentd-decisions (3/3),
+  per-agent tool counts and tokens matching the run summaries; the running S11 run (no summary yet, named from
+  its script) streamed `agent_update`s for its agent over `agents=1` as it worked. running → done was seen on
+  a scratch copy of agentd-decisions with its last journal result and summary appended live.
+- Known gap: an agent transcript's harness notification records (`[SYSTEM NOTIFICATION …]` user text) parse
+  as a new prompt, so that agent's stream shows an extra result/prompt pair (the main parser does the same).
+
+App side of S11 (2026-11-22). Choices made inside S11:
+- agentd is detected per client from `/info` `server.name == "agentd"` (agentd puts `server` at the top level;
+  `extra.server` is read too). Only then does the app pass `agents=1` and call `/agents`; an unreachable `/info`
+  counts as "not agentd" and is asked again next time. even-terminal sessions are unchanged.
+- Agent state lives in its own reducer (`AgentsState`, latest wins per agent and run), not in `Transcript`, which
+  ignores `agent_update`/`workflow_update`. An agent whose run is not known yet gets a placeholder run.
+- Agent transcripts are a cold flow per open agent screen (`/messages?agentId=` then `/events?agentId=`). The
+  screen shows nothing if `/messages` does not echo `agentId`: a server without S11 ignores the parameter and
+  would page the session's own transcript.
+- Running agents or runs keep a watched session's stream and the foreground service on (a background workflow
+  runs while the session is idle). Bounded by agentd's end rules (task notification, then 45 min stale, 2 h
+  while the session's process lives). The ongoing notification adds the
+  agents line under the session and is re-posted only when its text changes.
+- Rejected: one combined Transcript+agents state (agent updates would churn every transcript consumer); polling
+  `/agents` (the stream already carries changes; `/agents` is read on open and when the panel opens).
+- Bug found by the live check and fixed: `connectOnce` used `trySend` into a 64-item `callbackFlow` buffer and
+  silently dropped frames when OkHttp's reader got ahead (a 437-message replay lost about 290 messages and 14
+  of 17 agent states). Now `trySendBlocking`, with a regression test. This affected main transcripts too.
+- Verified: real agentd answers as fixtures (agentd serving its anonymised test data); live, the rebuilt agentd on
+  127.0.0.1:3458 against the owner's session (`LiveServerTest`, `ET_SESSION`): 14 agents, 3 runs, three agent
+  transcripts paged, all 17 states over `agents=1` with null ids. OkHttp reads the empty `id:` line as no id.
+- Not verified: the UI on a device (no emulator by rule); a real subagent permission request end to end.
+
+Review fixes to S11 (2026-11-22). Choices made inside S11, checked against the owner's data (read-only):
+- An agent stopped inside a terminal that stays open used to stay `running` (no end_turn, and the stale rule
+  was off while the session had a process). All 457 real Agent tool calls are launched async (the parent's
+  tool_result is "Async agent launched" at once), so the parent's tool_result says nothing; the end comes from
+  the parent's `<task-notification>` (`<task-id>` = agent id, status completed / failed / killed / stopped,
+  in `queue-operation` and `user` records; a record must start with it, so a quoted one in a tool result does
+  not count). A write after the notification means the agent was resumed (SendMessage). Workflows: the
+  notification's task id is not the run id; the Workflow tool's `toolUseResult` maps `taskId` to `runId`.
+- Stale bound now also applies with a live session, at 2 h (an agent may wait for a permission answer without
+  writing); journal-only agents and agent-less runs use the journal's mtime as activity.
+- Retried and resumed runs (3 of 58 real journals have a `started` repeating a `key`): a later `started` of the
+  same key hides the earlier agent; once the summary exists, agents not in its `workflowProgress` are hidden
+  (an aborted attempt's, e.g. 17 started for 11 counted); a summary older than the journal is ignored (in all
+  55 real summaries the summary is written 3 ms to 3.5 s after the journal). Rejected: a `superseded` state
+  (a new public value) and matching retries by label (labels repeat in fan-outs).
+- Agent transcript buffers hold 5,000 messages (10x a session's) and `/messages?agentId=` says
+  `truncated:true` when the start is gone; the app shows that. Rejected: paging agent transcripts from the
+  file (a second paging path for one rare case).
+- `/events?agents=1` for a session not found yet keeps retrying the tracker (every 5 s) while the client stays;
+  `provider.ErrNotFound` is now a retryable error for the hub, and "no tracker" (pi) is final.
+- App: `/agents` read while the stream is open keeps what the stream updated meanwhile
+  (`AgentsState.refreshedWith`); `/info` is asked again before each stream reconnect (last answer kept when it
+  is unreachable), so a rollback to even-terminal stops `agents=1`; an agent screen checks agentd first and
+  retries its first page instead of falling through to `/events?agentId=`.

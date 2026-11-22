@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/ids"
 )
 
 // Env is the variable that turns a test binary into the fake.

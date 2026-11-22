@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // agentFake is the claude fake with one subagent "a1" in session "live".

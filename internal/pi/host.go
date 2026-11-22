@@ -17,10 +17,10 @@ import (
 	"syscall"
 	"time"
 
-	"net.prototux/agentd/internal/approval"
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/ids"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/approval"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // A hosted pi session is "pi --mode rpc" (docs/server-protocols.md §7): commands on stdin, events on

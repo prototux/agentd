@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/config"
-	"net.prototux/agentd/internal/hooks"
+	"github.com/prototux/agentd/internal/config"
+	"github.com/prototux/agentd/internal/hooks"
 )
 
 // hooksCmd is "agentd hooks install|uninstall|status|relay".

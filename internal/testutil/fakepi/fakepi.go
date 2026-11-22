@@ -25,7 +25,7 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/ids"
 )
 
 type fake struct {

@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"net/http"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // errReadOnlyAgent answers a driving call that names an agent: agents are followed, not driven (S11).

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"net.prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/event"
 )
 
 const (

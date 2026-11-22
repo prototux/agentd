@@ -1,3 +1,3 @@
-module net.prototux/agentd
+module github.com/prototux/agentd
 
 go 1.27

@@ -9,10 +9,10 @@ import (
 	"slices"
 	"time"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/ids"
-	"net.prototux/agentd/internal/inject"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // forkTimeout bounds the wait for a forked process to report its new id.

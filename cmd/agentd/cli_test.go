@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"net.prototux/agentd/internal/hooks"
-	"net.prototux/agentd/internal/procscan"
+	"github.com/prototux/agentd/internal/hooks"
+	"github.com/prototux/agentd/internal/procscan"
 )
 
 func itoa(i int) string { return strconv.Itoa(i) }

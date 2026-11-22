@@ -4,8 +4,8 @@ import (
 	"os"
 	"testing"
 
-	"net.prototux/agentd/internal/event"
-	"net.prototux/agentd/internal/jsonl"
+	"github.com/prototux/agentd/internal/event"
+	"github.com/prototux/agentd/internal/jsonl"
 )
 
 // TestDump prints the messages of a transcript (DUMP=<path> go test -run TestDump -v).

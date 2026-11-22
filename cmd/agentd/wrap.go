@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"syscall"
 
-	"net.prototux/agentd/internal/ids"
-	"net.prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/inject"
 )
 
 // wrap is "agentd claude|pi [args]": the agent runs in a new tmux session (agentd-<program>-<hex>) and

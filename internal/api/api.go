@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"net.prototux/agentd/internal/hub"
-	"net.prototux/agentd/internal/provider"
+	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/provider"
 )
 
 // Server is the HTTP API.
