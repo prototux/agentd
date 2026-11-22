@@ -19,6 +19,10 @@ const (
 	BufferSize = 500
 	// hardLimit bounds a buffer that is kept above BufferSize to hold the start of a long turn.
 	hardLimit = 5 * BufferSize
+	// AgentBufferSize is the buffer of one agent's transcript (S11). An agent has no history fallback,
+	// so its buffer holds the whole transcript up to this (about 2,500 tool calls); /messages says when
+	// the start was dropped. It lives only while someone watches that agent.
+	AgentBufferSize = 10 * BufferSize
 	// subscriberQueue is how many messages a slow subscriber may lag before it is dropped
 	// (it reconnects with needReplay and catches up from the buffer).
 	subscriberQueue = 1024
@@ -171,9 +175,13 @@ func (h *Hub) trackTurn(s *session, e Entry) {
 // evict trims the buffer to BufferSize, except that the start of the turn in progress is kept (up to
 // hardLimit) so a client joining mid-turn sees the whole turn.
 func (h *Hub) evict(s *session) {
+	size, hard := BufferSize, hardLimit
+	if _, _, agent := SplitAgentKey(s.id); agent {
+		size, hard = AgentBufferSize, AgentBufferSize
+	}
 	n := 0
-	for len(s.entries)-n > BufferSize {
-		if s.turnStart != 0 && s.entries[n].ID >= s.turnStart && len(s.entries)-n <= hardLimit {
+	for len(s.entries)-n > size {
+		if s.turnStart != 0 && s.entries[n].ID >= s.turnStart && len(s.entries)-n <= hard {
 			break
 		}
 		n++

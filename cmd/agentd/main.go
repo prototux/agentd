@@ -90,12 +90,10 @@ type stack struct {
 // build wires the hub, the approval broker, the adapters and the hook receiver.
 func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	var reg *provider.Registry
-	// agentsOf finds the session's adapter, when it has subagents.
+	// agentsOf finds the session's adapter, when it has subagents. A session not found is
+	// provider.ErrNotFound: the hub asks again, as it may be listed a moment later.
 	agentsOf := func(ctx context.Context, id string) (provider.AgentAdapter, bool, error) {
 		a, _, err := reg.Find(ctx, "", id)
-		if errors.Is(err, provider.ErrNotFound) {
-			return nil, false, nil
-		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -105,6 +103,9 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	h := hub.New(func(ctx context.Context, id string) (provider.Follower, bool, error) {
 		if sid, agentID, ok := hub.SplitAgentKey(id); ok { // one subagent's transcript (S11)
 			aa, ok, err := agentsOf(ctx, sid)
+			if errors.Is(err, provider.ErrNotFound) {
+				return nil, false, nil
+			}
 			if !ok || err != nil {
 				return nil, false, err
 			}

@@ -16,6 +16,7 @@ import (
 type agentFake struct {
 	*fake
 	tracker *staticTracker
+	long    int // tool calls the agent's transcript adds after its start
 }
 
 type staticTracker struct{ agents []event.Agent }
@@ -34,20 +35,34 @@ func (f *agentFake) FollowAgent(_ context.Context, id, agentID string) (provider
 	if !f.HasAgent(context.Background(), id, agentID) {
 		return nil, provider.ErrAgentNotFound
 	}
-	return &agentTranscript{}, nil
+	return &agentTranscript{extra: f.long}, nil
 }
 
-type agentTranscript struct{ done bool }
+type agentTranscript struct {
+	done  bool
+	extra int
+}
 
 func (a *agentTranscript) Poll(context.Context) ([]event.Message, error) {
 	if a.done {
 		return nil, nil
 	}
 	a.done = true
-	return []event.Message{event.UserPrompt{Text: "agent task"}, event.Status{State: event.StateBusy}, event.ToolStart{Name: "Bash", ToolID: "t1"}}, nil
+	msgs := []event.Message{event.UserPrompt{Text: "agent task"}, event.Status{State: event.StateBusy}, event.ToolStart{Name: "Bash", ToolID: "t1"}}
+	for range a.extra {
+		msgs = append(msgs, event.ToolEnd{ToolID: "t1"}, event.ToolStart{Name: "Bash", ToolID: "t1"})
+	}
+	if a.extra > 0 { // a long agent that ended: its turn is over, so eviction no longer keeps its start
+		msgs = append(msgs, event.ToolEnd{ToolID: "t1"}, event.Status{State: event.StateIdle})
+	}
+	return msgs, nil
 }
 
 func agentsServer(t *testing.T) (*httptest.Server, *hub.Hub) {
+	return agentsServerWith(t, 0)
+}
+
+func agentsServerWith(t *testing.T, long int) (*httptest.Server, *hub.Hub) {
 	t.Helper()
 	reg := provider.NewRegistry()
 	af := &agentFake{
@@ -55,6 +70,7 @@ func agentsServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 			{ID: "live", Provider: "claude", Updated: now, Status: "busy", Liveness: provider.Terminal, Drive: provider.Drive{Prompt: provider.DriveNone}},
 		}},
 		tracker: &staticTracker{agents: []event.Agent{{ID: "a1", Kind: event.KindWorkflow, RunID: "wf1", Label: "build", State: event.AgentRunning}}},
+		long:    long,
 	}
 	reg.Register(af)
 	reg.Register(&fake{name: "pi", sessions: []provider.Session{{ID: "p1", Provider: "pi", Liveness: provider.Ended}}})
@@ -145,5 +161,25 @@ func TestEventsAgentsOptIn(t *testing.T) {
 	}
 	if f := readFrame(t, r); !strings.HasPrefix(f, "id: 4\n") {
 		t.Fatalf("%q", f)
+	}
+}
+
+// An agent's transcript has no history to fall back on: its buffer holds far more than a session's,
+// and /messages says when the start asked for is gone.
+func TestLongAgentTranscriptKeepsItsStart(t *testing.T) {
+	ts, _ := agentsServerWith(t, hub.BufferSize) // 1,005 messages: a session buffer would drop the start
+	_, b := do(t, ts, "GET", "/api/messages?sessionId=live&agentId=a1", "", true)
+	if !strings.HasPrefix(b, `{"messages":[{"id":1,"type":"user_prompt"`) || strings.Contains(b, "truncated") {
+		t.Fatalf("start of a long agent: %.200s", b)
+	}
+	ts, _ = agentsServerWith(t, hub.AgentBufferSize)
+	_, b = do(t, ts, "GET", "/api/messages?sessionId=live&agentId=a1", "", true)
+	if !strings.Contains(b, `"truncated":true`) || strings.Contains(b, `"type":"user_prompt"`) {
+		t.Fatalf("longer than the agent buffer: %.200s … %s", b, b[max(0, len(b)-200):])
+	}
+	// A client that has everything up to the buffer's start is told nothing is missing.
+	_, b = do(t, ts, "GET", "/api/messages?sessionId=live&agentId=a1&after=10000", "", true)
+	if strings.Contains(b, "truncated") {
+		t.Fatalf("nothing missing after the start: %.200s", b)
 	}
 }

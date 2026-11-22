@@ -323,7 +323,8 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	var b bytes.Buffer
 	b.WriteString(`{"messages":[`)
-	for i, e := range s.Hub.After(key, after) {
+	entries := s.Hub.After(key, after)
+	for i, e := range entries {
 		if i > 0 {
 			b.WriteByte(',')
 		}
@@ -334,6 +335,10 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"state": state, "sessionId": id, "provider": prov}
 	if agentID != "" {
 		resp["agentId"] = agentID
+		// An agent has no history to page: say when its buffer no longer holds the start asked for.
+		if len(entries) > 0 && entries[0].ID > after+1 {
+			resp["truncated"] = true
+		}
 	}
 	tail, _ := json.Marshal(resp)
 	b.Write(tail[1:])

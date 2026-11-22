@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +23,8 @@ import (
 // own buffer and ids; that session is forgotten (buffer and follower) when its grace period ends, so
 // memory stays bounded by the agents someone watches.
 
-// AgentsFunc returns the agent tracker of a session id; ok=false when its provider has none.
+// AgentsFunc returns the agent tracker of a session id; ok=false (and no error) when its provider has
+// none. An error, provider.ErrNotFound included (a session not listed yet), is asked again later.
 type AgentsFunc func(ctx context.Context, id string) (t provider.AgentTracker, ok bool, err error)
 
 const agentKeySep = "/" // never in a session or agent id (provider.ValidID)
@@ -51,6 +53,7 @@ type agentWatch struct {
 	initMu    sync.Mutex
 	tracker   provider.AgentTracker
 	lastRetry time.Time
+	none      bool // the session's provider has no tracker: never asked again
 }
 
 // AgentSubscription is one agents=1 /events client.
@@ -102,13 +105,21 @@ func (h *Hub) SubscribeAgents(ctx context.Context, id string) (*AgentSubscriptio
 	w := h.watchLocked(id)
 	w.lastTouch = time.Now() // the loop cannot forget the watch while it starts
 	h.mu.Unlock()
-	h.ensureAgents(ctx, w)
+	tracked := h.ensureAgents(ctx, w)
+	w.initMu.Lock()
+	retry := !tracked && !w.none && h.opts.Agents != nil
+	w.initMu.Unlock()
 	// Registered after the first poll, with the state under the same lock: the client gets each update
 	// once, in the state or on the channel.
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	sub := &AgentSubscription{ch: make(chan []byte, subscriberQueue), h: h, w: w}
 	w.subs[sub] = struct{}{}
+	if retry && !w.polling {
+		// No tracker yet (the session is not found yet, or finding it failed): the loop asks again
+		// every Retry while this client stays, and polls once there is one.
+		h.startLoopLocked(w)
+	}
 	snap := make([][]byte, 0, len(w.order))
 	for _, k := range w.order {
 		snap = append(snap, w.sent[k])
@@ -140,16 +151,7 @@ func (h *Hub) Agents(ctx context.Context, id string) (agents []event.Agent, work
 // running, so the caller reads a fresh state. It reports whether the session has a tracker.
 func (h *Hub) ensureAgents(ctx context.Context, w *agentWatch) bool {
 	w.initMu.Lock()
-	if w.tracker == nil && h.opts.Agents != nil && time.Since(w.lastRetry) >= h.opts.Retry {
-		w.lastRetry = time.Now()
-		t, ok, err := h.opts.Agents(ctx, w.id)
-		switch {
-		case err != nil:
-			h.opts.Log.Warn("track agents", "session", w.id, "err", err)
-		case ok:
-			w.tracker = t
-		}
-	}
+	h.tryTrackerLocked(ctx, w)
 	if w.tracker != nil {
 		h.mu.Lock()
 		running := w.polling
@@ -167,11 +169,34 @@ func (h *Hub) ensureAgents(ctx context.Context, w *agentWatch) bool {
 	defer h.mu.Unlock()
 	w.lastTouch = time.Now()
 	if !w.polling {
-		loopCtx, cancel := context.WithCancel(context.Background())
-		w.polling, w.stop = true, cancel
-		go h.agentsLoop(loopCtx, w)
+		h.startLoopLocked(w)
 	}
 	return true
+}
+
+// tryTrackerLocked asks for the session's tracker, at most once per Retry. Callers hold w.initMu.
+func (h *Hub) tryTrackerLocked(ctx context.Context, w *agentWatch) {
+	if w.tracker != nil || w.none || h.opts.Agents == nil || time.Since(w.lastRetry) < h.opts.Retry {
+		return
+	}
+	w.lastRetry = time.Now()
+	t, ok, err := h.opts.Agents(ctx, w.id)
+	switch {
+	case errors.Is(err, provider.ErrNotFound): // not listed yet: asked again
+	case err != nil:
+		h.opts.Log.Warn("track agents", "session", w.id, "err", err)
+	case ok:
+		w.tracker = t
+	default:
+		w.none = true
+	}
+}
+
+// startLoopLocked starts the polling loop. Callers hold h.mu.
+func (h *Hub) startLoopLocked(w *agentWatch) {
+	loopCtx, cancel := context.WithCancel(context.Background())
+	w.polling, w.stop = true, cancel
+	go h.agentsLoop(loopCtx, w)
 }
 
 // pollAgents polls the tracker and sends what changed. Callers hold w.initMu.
@@ -244,7 +269,10 @@ func (h *Hub) agentsLoop(ctx context.Context, w *agentWatch) {
 			return
 		}
 		w.initMu.Lock()
-		h.pollAgents(ctx, w)
+		h.tryTrackerLocked(ctx, w)
+		if w.tracker != nil {
+			h.pollAgents(ctx, w)
+		}
 		w.initMu.Unlock()
 	}
 }

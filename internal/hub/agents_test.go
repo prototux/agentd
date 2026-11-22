@@ -149,3 +149,45 @@ func TestAgentStreamIsForgottenAfterGrace(t *testing.T) {
 		t.Fatalf("rebuilt %+v, followers %d", backlog, created)
 	}
 }
+
+// A client that subscribes before the session can be found (not listed yet) still gets its agents:
+// the loop asks for the tracker again while the client stays. A provider without trackers is not
+// asked again.
+func TestAgentsSubscriptionRetriesAnUnknownSession(t *testing.T) {
+	ft := &fakeTracker{agents: []event.Agent{{ID: "a1", State: event.AgentRunning}}}
+	var mu sync.Mutex
+	calls := map[string]int{}
+	h := New(nil, Options{
+		AgentPoll: 5 * time.Millisecond, Grace: 30 * time.Millisecond, Retry: 10 * time.Millisecond,
+		Agents: func(_ context.Context, id string) (provider.AgentTracker, bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls[id]++
+			switch {
+			case id == "pi":
+				return nil, false, nil
+			case calls[id] < 3:
+				return nil, false, provider.ErrNotFound
+			}
+			return ft, true, nil
+		},
+	})
+	defer h.Close()
+	sub, state := h.SubscribeAgents(context.Background(), "s")
+	defer sub.Close()
+	if len(state) != 0 {
+		t.Fatalf("state before the session is found: %q", state)
+	}
+	if got := recv(t, sub.C()); !strings.Contains(got, `"id":"a1"`) {
+		t.Fatalf("update after the retry: %s", got)
+	}
+
+	pi, _ := h.SubscribeAgents(context.Background(), "pi")
+	defer pi.Close()
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["pi"] != 1 {
+		t.Fatalf("a provider without trackers asked %d times", calls["pi"])
+	}
+}
