@@ -28,8 +28,11 @@ type Server struct {
 	Version         string // agentd version
 	Expose          string // /info extra.expose
 	DefaultProvider string
-	AllowCORS       bool
-	Log             *slog.Logger
+	// SessionProviders are the providers GET /sessions merges without ?provider= (empty: all). The
+	// names must be served by Registry (cmd/agentd checks them at start).
+	SessionProviders []string
+	AllowCORS        bool
+	Log              *slog.Logger
 	// LogRequests logs every request (failed authentication is always logged).
 	LogRequests bool
 	// Heartbeat is the SSE comment period (15 s).

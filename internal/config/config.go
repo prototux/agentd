@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,12 +92,29 @@ type Settings struct {
 	HostedIdle     time.Duration // a hosted process idle this long is ended (0: never)
 	HookWait       time.Duration // how long a terminal permission request waits for the phone
 	HookSecretFile string        // shared secret of the hook relay
+	// ApprovalTimeout denies a hosted session's permission request or question the phone has not
+	// answered in this long (0: never). Terminal sessions wait HookWait instead.
+	ApprovalTimeout time.Duration
+	// PiExtension is where the pi approval extension is written for hosted pi (empty: none, tests).
+	PiExtension string
+
+	// SessionProviders are the providers GET /sessions lists without ?provider= (S6).
+	SessionProviders []string
 }
+
+// DefaultSessionProviders is the unfiltered /sessions list: Claude Code and pi merged.
+const DefaultSessionProviders = "claude,pi"
 
 // DefaultHookSecretFile is where the hook relay's secret lives.
 func DefaultHookSecretFile() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "agentd", "hook-secret")
+}
+
+// DefaultPiExtension is where the pi approval extension is written.
+func DefaultPiExtension() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "agentd", "pi-approval.ts")
 }
 
 // Expose is the /info extra.expose value for the network mode: agentd has no tunnels, so it is "off"
@@ -134,6 +152,8 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		idle      = fs.Duration("hosted-idle", 30*time.Minute, "end a hosted process after this long idle (0: never)")
 		hookWait  = fs.Duration("hook-wait", 120*time.Second, "how long a terminal permission request waits for the phone")
 		secret    = fs.String("hook-secret", DefaultHookSecretFile(), "hook relay secret file (created if missing)")
+		approve   = fs.Duration("approval-timeout", 30*time.Minute, "deny a hosted session's permission request or question unanswered this long (0: never)")
+		listed    = fs.String("session-providers", DefaultSessionProviders, "providers GET /api/sessions lists without ?provider= (comma list; env AGENTD_SESSION_PROVIDERS)")
 	)
 	fs.IntVar(port, "p", 0, "shorthand for --port")
 	fs.StringVar(iface, "i", "", "shorthand for --interface")
@@ -156,9 +176,17 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		Name: firstNonEmpty(*name, et.Name), DefaultProvider: firstNonEmpty(et.Provider, "claude"),
 		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, Verbose: *verbose,
 		ClaudeBin: *claudeBin, PiBin: *piBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
+		ApprovalTimeout: *approve, PiExtension: DefaultPiExtension(),
 	}
-	if s.HostedIdle < 0 || s.HookWait <= 0 {
-		return Settings{}, errors.New("--hosted-idle must be >= 0 and --hook-wait > 0")
+	if s.HostedIdle < 0 || s.HookWait <= 0 || s.ApprovalTimeout < 0 {
+		return Settings{}, errors.New("--hosted-idle and --approval-timeout must be >= 0 and --hook-wait > 0")
+	}
+	providers := *listed
+	if !set["session-providers"] && getenv("AGENTD_SESSION_PROVIDERS") != "" {
+		providers = getenv("AGENTD_SESSION_PROVIDERS")
+	}
+	if s.SessionProviders, err = splitList(providers); err != nil {
+		return Settings{}, fmt.Errorf("--session-providers: %w", err)
 	}
 
 	s.Token = firstNonEmpty(getenv("BRIDGE_TOKEN"), et.Token)
@@ -342,6 +370,26 @@ func tailscaleIPv4() (string, error) {
 		return "", fmt.Errorf("unexpected output %q", out)
 	}
 	return ip.String(), nil
+}
+
+// splitList reads a comma list of names: blanks around names are dropped, duplicates and an empty
+// list are errors (an empty /sessions by mistake would look like a broken server).
+func splitList(v string) ([]string, error) {
+	var out []string
+	for _, n := range strings.Split(v, ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if slices.Contains(out, n) {
+			return nil, fmt.Errorf("%q is listed twice", n)
+		}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no provider listed")
+	}
+	return out, nil
 }
 
 func firstNonEmpty(s ...string) string {

@@ -44,7 +44,10 @@ func e2e(t *testing.T) (*httptest.Server, config.Settings) {
 		ClaudeHome: claudeHome, PiDir: filepath.Join(root, "pi"), ClaudeBin: os.Args[0], PiBin: os.Args[0],
 		HostedIdle: time.Minute, HookWait: time.Second, HookSecretFile: filepath.Join(root, "hook-secret"),
 	}
-	st := build(s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	st, err := build(s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	ts := httptest.NewServer(st.handler)
 	t.Cleanup(func() { ts.Close(); st.close() })
 	return ts, s

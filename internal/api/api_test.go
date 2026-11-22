@@ -77,7 +77,8 @@ func (o *once) Poll(context.Context) ([]event.Message, error) {
 
 var now = time.Date(2026, 11, 22, 16, 0, 30, 186e6, time.UTC)
 
-func server(t *testing.T) (*httptest.Server, *hub.Hub) {
+// server serves the fake adapters; configure changes the Server before it starts.
+func server(t *testing.T, configure ...func(*Server)) (*httptest.Server, *hub.Hub) {
 	t.Helper()
 	reg := provider.NewRegistry()
 	reg.Register(&fake{name: "claude", sessions: []provider.Session{
@@ -97,6 +98,9 @@ func server(t *testing.T) (*httptest.Server, *hub.Hub) {
 		return f, true, err
 	}, hub.Options{PollInterval: 10 * time.Millisecond})
 	s := &Server{Token: token, Registry: reg, Hub: h, Version: "test", Expose: "off", DefaultProvider: "claude", Heartbeat: 50 * time.Millisecond}
+	for _, c := range configure {
+		c(s)
+	}
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(func() { ts.Close(); h.Close() })
 	return ts, h
@@ -180,6 +184,35 @@ func TestSessions(t *testing.T) {
 	_, body = do(t, ts, "GET", "/api/sessions?limit=1&provider=claude-sync", "", true)
 	if !strings.Contains(body, `"id":"live"`) || strings.Count(body, `"id"`) != 1 {
 		t.Fatalf("limit+alias: %s", body)
+	}
+}
+
+// S6: the unfiltered list holds the configured providers only; ?provider= still picks any served one.
+func TestSessionProviders(t *testing.T) {
+	ids := func(ts *httptest.Server, path string) string {
+		_, body := do(t, ts, "GET", path, "", true)
+		var r struct {
+			Sessions []struct{ ID string } `json:"sessions"`
+		}
+		if err := json.Unmarshal([]byte(body), &r); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, s := range r.Sessions {
+			out = append(out, s.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	ts, _ := server(t, func(s *Server) { s.SessionProviders = []string{"pi"} })
+	if got := ids(ts, "/api/sessions"); got != "p1" {
+		t.Fatalf("pi only: %s", got)
+	}
+	if got := ids(ts, "/api/sessions?provider=claude"); got != "live,old" {
+		t.Fatalf("filter: %s", got)
+	}
+	ts, _ = server(t, func(s *Server) { s.SessionProviders = []string{"claude-sync", "pi"} })
+	if got := ids(ts, "/api/sessions"); got != "live,p1,old" {
+		t.Fatalf("alias and merge: %s", got)
 	}
 }
 

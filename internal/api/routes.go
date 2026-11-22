@@ -57,10 +57,22 @@ func intParam(r *http.Request, name string, def int) int {
 	return v
 }
 
-// adapters returns the adapters a request addresses: the named provider, or all of them.
+// adapters returns the adapters a /sessions request lists: the named provider, or the configured
+// SessionProviders (all of them when none are configured).
 func (s *Server) adapters(name string) ([]provider.Adapter, error) {
-	if name == "" {
+	if name == "" && len(s.SessionProviders) == 0 {
 		return s.Registry.All(), nil
+	}
+	if name == "" {
+		out := make([]provider.Adapter, 0, len(s.SessionProviders))
+		for _, n := range s.SessionProviders {
+			a, err := s.Registry.Get(n)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, nil
 	}
 	a, err := s.Registry.Get(name)
 	if err != nil {

@@ -25,3 +25,6 @@ go test ./internal/...                   # unit tests, fixtures in testdata/
 `POST /api/prompt` extensions: `model` (passed to a newly started process), `drive` (`tmux`, `inbox` or `stophook`
 for a terminal session), `fork:true`, `force:true`. `/sessions` and `/status` report `liveness`, `drive` and
 `canApprove`.
+
+`GET /api/sessions` without `?provider=` merges the providers of `--session-providers` (comma list, default
+`claude,pi`; env `AGENTD_SESSION_PROVIDERS`); `?provider=` still picks any one.

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -87,7 +88,7 @@ type stack struct {
 }
 
 // build wires the hub, the approval broker, the adapters and the hook receiver.
-func build(s config.Settings, log *slog.Logger) *stack {
+func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	var reg *provider.Registry
 	h := hub.New(func(ctx context.Context, id string) (provider.Follower, bool, error) {
 		a, _, err := reg.Find(ctx, "", id)
@@ -123,10 +124,17 @@ func build(s config.Settings, log *slog.Logger) *stack {
 	reg.Register(ca, "claude-sync")
 	reg.Register(pa)
 	reg.Plan("codex") // accepted by the API, not served yet; opencode and hermes register here later
+	listed, err := servedProviders(reg, s.SessionProviders)
+	if err != nil {
+		ca.Close(time.Second)
+		pa.Close(time.Second)
+		h.Close()
+		return nil, fmt.Errorf("--session-providers: %w", err)
+	}
 
 	srv := &api.Server{
 		Token: s.Token, Registry: reg, Hub: h, Version: version, Expose: s.Expose(),
-		DefaultProvider: s.DefaultProvider, AllowCORS: s.AllowCORS, Log: log, LogRequests: s.Verbose,
+		DefaultProvider: s.DefaultProvider, SessionProviders: listed, AllowCORS: s.AllowCORS, Log: log, LogRequests: s.Verbose,
 	}
 	mux := http.NewServeMux()
 	mux.Handle(hooks.Path, receiver) // loopback + secret, outside the token-checked API
@@ -135,7 +143,23 @@ func build(s config.Settings, log *slog.Logger) *stack {
 		ca.Close(5 * time.Second)
 		pa.Close(5 * time.Second)
 		h.Close()
-	}}
+	}}, nil
+}
+
+// servedProviders checks the providers the unfiltered /sessions lists: each must be served now (a
+// planned one such as codex is refused) and is named canonically (claude-sync becomes claude).
+func servedProviders(reg *provider.Registry, names []string) ([]string, error) {
+	var out []string
+	for _, n := range names {
+		a, err := reg.Get(n)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(out, a.Name()) {
+			out = append(out, a.Name())
+		}
+	}
+	return out, nil
 }
 
 func serve(args []string, stderr io.Writer) int {
@@ -154,7 +178,11 @@ func serve(args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	st := build(s, log)
+	st, err := build(s, log)
+	if err != nil {
+		log.Error("configuration", "err", err)
+		return 2
+	}
 	defer st.close()
 	handler := st.handler
 
