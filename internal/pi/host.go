@@ -96,7 +96,8 @@ func (a *Adapter) startPi(id, cwd, resumePath, forkPath, model string) (*hostedP
 	}
 	cmd := exec.Command(a.opts.Bin, args...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), a.opts.HostEnv...)
+	cmd.Env = provider.ChildEnv(a.opts.HostEnv)
+	cmd.WaitDelay = 5 * time.Second // a descendant holding stderr must not keep the host registered
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	h := &hostedPi{a: a, id: id, cwd: cwd, started: time.Now(), cmd: cmd, exited: make(chan struct{}), dialogs: map[string]context.CancelFunc{}, toolArgs: map[string]map[string]any{}}
 	cmd.Stderr = writerFunc(func(p []byte) (int, error) {
@@ -224,6 +225,10 @@ func (h *hostedPi) close() {
 	h.mu.Lock()
 	h.closing = true
 	h.mu.Unlock()
+	h.closeStdin()
+}
+
+func (h *hostedPi) closeStdin() {
 	h.wmu.Lock()
 	_ = h.stdin.Close()
 	h.wmu.Unlock()
@@ -256,8 +261,8 @@ func (h *hostedPi) read(stdout io.Reader) {
 	if h.idle != nil {
 		h.idle.Stop()
 	}
+	h.closing = true // prompt answers errClosing now: its caller waits for exited, then resumes
 	h.mu.Unlock()
-	close(h.exited)
 	h.a.log().Info("hosted pi exited", "session", h.id, "err", err)
 	if busy {
 		h.smu.Lock()
@@ -271,12 +276,15 @@ func (h *hostedPi) read(stdout io.Reader) {
 	if queued > 0 {
 		h.publish(event.Notification{Title: "Session ended", Message: fmt.Sprintf("%d queued message(s) were not sent", queued)})
 	}
+	// Unregistered and caught up before exited is closed: whoever waits on it then finds the session
+	// ended, not this dead host.
 	h.a.hmu.Lock()
 	if h.a.hosts[h.id] == h {
 		delete(h.a.hosts, h.id)
 	}
 	h.a.hmu.Unlock()
 	h.a.hostedEnded(h.id)
+	close(h.exited)
 }
 
 // rpcLine is the part of an rpc event agentd reads.
@@ -437,12 +445,16 @@ func (h *hostedPi) armIdle() {
 		h.idle.Stop()
 	}
 	h.idle = time.AfterFunc(d, func() {
+		// Decided and marked under one lock: a prompt arriving now gets errClosing and resumes.
 		h.mu.Lock()
-		idle := !h.busy && len(h.queue) == 0 && len(h.dialogs) == 0
+		idle := !h.busy && len(h.queue) == 0 && len(h.dialogs) == 0 && !h.closing
+		if idle {
+			h.closing = true
+		}
 		h.mu.Unlock()
 		if idle {
 			h.a.log().Info("hosted pi idle, ending it", "session", h.id, "after", d)
-			h.close()
+			h.closeStdin()
 		}
 	})
 }
@@ -556,7 +568,19 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
 	if h, ok := a.hostedSession(s.ID); ok {
-		return s.ID, h.prompt(req.Text)
+		err := h.prompt(req.Text)
+		if !errors.Is(err, errClosing) {
+			return s.ID, err
+		}
+		a.startMu.Unlock()
+		select { // ending (idle timeout, crash): start a new one once it is gone
+		case <-h.exited:
+		case <-time.After(10 * time.Second):
+		}
+		a.startMu.Lock()
+		if h, ok := a.hostedSession(s.ID); ok {
+			return s.ID, h.prompt(req.Text)
+		}
 	}
 	if fi, err := os.Stat(s.Cwd); err != nil || !fi.IsDir() {
 		return "", provider.RequestError(fmt.Sprintf("The session's directory %q no longer exists", s.Cwd))

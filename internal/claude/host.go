@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,6 +16,7 @@ import (
 
 	"net.prototux/agentd/internal/approval"
 	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/provider"
 )
 
 // A hosted session is a long-lived headless Claude Code process that agentd owns
@@ -38,6 +37,10 @@ var sessionEnv = []string{
 	"CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
 	"CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_SSE_PORT",
 }
+
+// waitDelay bounds how long Wait waits for the stderr pipe once the process exited: a background
+// child that inherited it would otherwise keep the session registered as hosted forever.
+const waitDelay = 5 * time.Second
 
 // errClosing: the process is ending (idle timeout); the caller resumes the session in a new one.
 var errClosing = errors.New("the hosted process is ending")
@@ -91,14 +94,6 @@ func (a *Adapter) IsHosted(id string) bool {
 	return ok
 }
 
-func hostEnv(extra []string) []string {
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		name, _, _ := strings.Cut(kv, "=")
-		return slices.Contains(sessionEnv, name)
-	})
-	return append(env, extra...)
-}
-
 // start launches a process for spec and, unless it forks, registers it under spec.id at once. A fork
 // learns its id from system/init, so the caller writes the prompt and then waits for it.
 func (a *Adapter) start(spec startSpec) (*hosted, error) {
@@ -117,7 +112,9 @@ func (a *Adapter) start(spec startSpec) (*hosted, error) {
 	}
 	cmd := exec.Command(a.opts.Bin, args...)
 	cmd.Dir = spec.cwd
-	cmd.Env = hostEnv(a.opts.HostEnv)
+	cmd.Env = provider.ChildEnv(a.opts.HostEnv, sessionEnv...)
+	// Wait returns this long after the process exits even if a descendant still holds stderr.
+	cmd.WaitDelay = waitDelay
 	// Own process group: a Ctrl-C meant for agentd's terminal must not hit the sessions.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	h := &hosted{
@@ -327,6 +324,10 @@ func (h *hosted) close() {
 	h.mu.Lock()
 	h.closing = true
 	h.mu.Unlock()
+	h.closeStdin()
+}
+
+func (h *hosted) closeStdin() {
 	h.wmu.Lock()
 	_ = h.stdin.Close()
 	h.wmu.Unlock()
@@ -367,8 +368,8 @@ func (h *hosted) exit(err error) {
 		h.idle.Stop()
 	}
 	closing := h.closing
+	h.closing = true // prompt answers errClosing now: its caller waits for exited, then resumes
 	h.mu.Unlock()
-	close(h.exited)
 	for _, c := range cancels {
 		c()
 	}
@@ -385,10 +386,13 @@ func (h *hosted) exit(err error) {
 	if queued > 0 {
 		h.publish(event.Notification{Title: "Session ended", Message: fmt.Sprintf("%d queued message(s) were not sent", queued)})
 	}
+	// Unregistered and caught up before exited is closed: whoever waits on it then finds the session
+	// ended, not this dead host.
 	h.a.unregister(h)
 	if id != "" {
 		h.a.hostedEnded(id)
 	}
+	close(h.exited)
 }
 
 // streamLine is the part of a stdout event agentd reads.
@@ -594,12 +598,17 @@ func (h *hosted) armIdle() {
 		h.idle.Stop()
 	}
 	h.idle = time.AfterFunc(d, func() {
+		// Decided and marked under one lock: a prompt arriving now gets errClosing and resumes the
+		// session, instead of starting a turn whose stdin is about to close.
 		h.mu.Lock()
-		idle := !h.busy && len(h.queue) == 0 && len(h.ctl) == 0
+		idle := !h.busy && len(h.queue) == 0 && len(h.ctl) == 0 && !h.closing
+		if idle {
+			h.closing = true
+		}
 		h.mu.Unlock()
 		if idle {
 			h.a.log().Info("hosted claude idle, ending it", "session", h.sessionID(), "after", d)
-			h.close()
+			h.closeStdin()
 		}
 	})
 }

@@ -94,9 +94,18 @@ func (a *Adapter) startResume(ctx context.Context, s provider.Session, req provi
 		return "", errNoHosting
 	}
 	a.startMu.Lock()
-	if h, ok := a.hostedSession(s.ID); ok { // another prompt started it meanwhile
+	for retried := false; ; retried = true {
+		h, ok := a.hostedSession(s.ID) // another prompt started it meanwhile
+		if !ok {
+			break
+		}
 		a.startMu.Unlock()
-		return s.ID, h.prompt(req.Text)
+		err := h.prompt(req.Text)
+		if !errors.Is(err, errClosing) || retried {
+			return s.ID, err
+		}
+		a.waitExit(ctx, h) // it is ending (idle timeout, crash): start a new one
+		a.startMu.Lock()
 	}
 	cwd, err := a.sessionCwd(s)
 	if err != nil {

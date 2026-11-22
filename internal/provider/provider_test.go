@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -72,5 +73,21 @@ func TestFindTriesOtherProviders(t *testing.T) {
 	}
 	if _, _, err := r.Find(context.Background(), "", "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown: %v", err)
+	}
+}
+
+func TestChildEnvDropsTheToken(t *testing.T) {
+	t.Setenv("BRIDGE_TOKEN", "tok")
+	t.Setenv("PORT", "3457")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("KEEP_ME", "yes")
+	env := strings.Join(ChildEnv([]string{"EXTRA=1"}, "CLAUDECODE"), "\n")
+	for _, gone := range []string{"BRIDGE_TOKEN=", "PORT=", "CLAUDECODE="} {
+		if strings.Contains("\n"+env, "\n"+gone) {
+			t.Errorf("%s passed to the agent", gone)
+		}
+	}
+	if !strings.Contains(env, "KEEP_ME=yes") || !strings.Contains(env, "EXTRA=1") {
+		t.Errorf("env %q", env)
 	}
 }

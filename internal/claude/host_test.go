@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net"
 	"os"
@@ -391,4 +392,32 @@ func TestTerminalDelivery(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: "term"}); err != provider.ErrSessionLive {
 		t.Fatalf("no method: %v", err)
 	}
+}
+
+// The idle timeout ends the process; when its exited channel closes the host is already gone, so a
+// prompt waiting on it resumes the session instead of finding the dead host.
+func TestIdleEndThenResume(t *testing.T) {
+	a, h, root := hostedAdapter(t, Options{IdleTimeout: 50 * time.Millisecond})
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "say hi", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := a.hostedSession(id)
+	until(t, h, id, isResult)
+	select {
+	case <-host.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("idle process never ended")
+	}
+	if a.IsHosted(id) {
+		t.Fatal("exited closed while the host was still registered")
+	}
+	if err := host.prompt("late"); !errors.Is(err, errClosing) && err == nil {
+		t.Fatalf("prompt to an ended host: %v", err)
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "say hi again", SessionID: id}); err != nil {
+		t.Fatalf("resume after the idle end: %v", err)
+	}
+	untilN(t, h, id, isResult, 2)
 }
