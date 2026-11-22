@@ -48,7 +48,9 @@ func LoadSecret(path string, create bool) (string, error) {
 }
 
 // Relay forwards one hook call (stdin) to agentd and prints its answer. It never fails the hook: any
-// error prints nothing and the caller exits 0, so Claude Code goes on as without agentd.
+// error prints nothing and the caller exits 0, so Claude Code goes on as without agentd. The secret
+// never goes on the wire, and an answer is printed only when it proves it came from agentd (auth.go):
+// another program on the port cannot approve tools or inject prompts.
 func Relay(stdin io.Reader, stdout io.Writer, url, secretFile string, timeout time.Duration) error {
 	body, err := io.ReadAll(io.LimitReader(stdin, 4<<20))
 	if err != nil {
@@ -63,7 +65,8 @@ func Relay(stdin io.Reader, stdout io.Writer, url, secretFile string, timeout ti
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(Header, secret)
+	sig, nonce := Sign(secret, body)
+	req.Header.Set(Header, sig)
 	resp, err := (&http.Client{Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
@@ -75,6 +78,9 @@ func Relay(stdin io.Reader, stdout io.Writer, url, secretFile string, timeout ti
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("agentd answered %s", resp.Status)
+	}
+	if !VerifyReply(secret, nonce, out, resp.Header.Get(ReplyHeader)) {
+		return errors.New("the listener is not agentd (its answer does not prove the hook secret); ignored")
 	}
 	_, err = stdout.Write(out)
 	return err

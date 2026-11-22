@@ -147,8 +147,10 @@ func TestEndToEndHostedClaude(t *testing.T) {
 		t.Fatalf("%v", pr)
 	}
 	secret, _ := os.ReadFile(s.HookSecretFile)
-	hreq, _ := http.NewRequest("POST", ts.URL+hooks.Path, strings.NewReader(`{"session_id":"`+id+`","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"touch b.txt"}}`))
-	hreq.Header.Set(hooks.Header, strings.TrimSpace(string(secret)))
+	hbody := `{"session_id":"` + id + `","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"touch b.txt"}}`
+	hreq, _ := http.NewRequest("POST", ts.URL+hooks.Path, strings.NewReader(hbody))
+	sig, _ := hooks.Sign(strings.TrimSpace(string(secret)), []byte(hbody))
+	hreq.Header.Set(hooks.Header, sig)
 	hresp, err := http.DefaultClient.Do(hreq)
 	if err != nil {
 		t.Fatal(err)

@@ -67,6 +67,12 @@ func hooksCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		report(stdout, "installed", *settings, res)
+		// Hooks go to whatever listens on the port (even-terminal on 3456 during a side-by-side test);
+		// the relay ignores answers that are not agentd's, but the owner should know.
+		var ping strings.Builder
+		if err := hooks.Relay(strings.NewReader(`{"hook_event_name":"Ping"}`), &ping, url, *secretFile, 2*time.Second); err != nil {
+			fmt.Fprintf(stderr, "warning: agentd does not answer at %s (%v); hooks do nothing until \"agentd serve\" listens on port %d\n", url, err, *port)
+		}
 		return 0
 	case "uninstall":
 		res, err := hooks.Uninstall(*settings, nil)

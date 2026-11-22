@@ -10,7 +10,6 @@ package hooks
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -28,7 +27,7 @@ import (
 // Path is where the receiver is mounted.
 const Path = "/hooks/claude"
 
-// Header carries the shared secret.
+// Header carries the relay's proof that it holds the shared secret (auth.go).
 const Header = "X-Agentd-Hook"
 
 // DefaultWait is how long a PermissionRequest waits for the phone. The terminal dialog is open the
@@ -60,6 +59,8 @@ type Receiver struct {
 	Hosted func(id string) bool
 	Wait   time.Duration
 	Log    *slog.Logger
+
+	nonces nonces
 
 	mu   sync.Mutex
 	seen map[string]time.Time // sessions that called a hook, until SessionEnd
@@ -146,31 +147,47 @@ func callKey(tool string, input map[string]any) string {
 }
 
 func (rc *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !loopback(r.RemoteAddr) {
+	// Loopback peers only, and never a request a reverse proxy forwarded (it connects from loopback
+	// on behalf of anyone).
+	if !loopback(r.RemoteAddr) || r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" {
 		http.Error(w, "loopback only", http.StatusForbidden)
-		return
-	}
-	if rc.Secret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(Header)), []byte(rc.Secret)) != 1 {
-		rc.log().Warn("hook call with a bad secret", "remote", r.RemoteAddr)
-		http.Error(w, "bad secret", http.StatusForbidden)
 		return
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	var in Input
 	data, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	if err != nil || json.Unmarshal(data, &in) != nil {
-		writeOutput(w, nil) // fail open
+	if err != nil {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	nonce, err := rc.nonces.verify(rc.Secret, r.Header.Get(Header), data, time.Now())
+	if err != nil {
+		rc.log().Warn("hook call refused", "remote", r.RemoteAddr, "reason", err)
+		http.Error(w, "bad secret", http.StatusForbidden)
+		return
+	}
+	reply := func(v any) {
+		if v == nil {
+			v = map[string]any{}
+		}
+		b, _ := json.Marshal(v)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(ReplyHeader, ReplyMAC(rc.Secret, nonce, b))
+		_, _ = w.Write(b)
+	}
+	var in Input
+	if json.Unmarshal(data, &in) != nil {
+		reply(nil) // fail open
 		return
 	}
 	if in.Event == "Ping" { // agentd hooks status
-		writeOutput(w, map[string]any{"agentd": true})
+		reply(map[string]any{"agentd": true})
 		return
 	}
 	if in.SessionID == "" {
-		writeOutput(w, nil)
+		reply(nil)
 		return
 	}
 	use := rc.mark(in)
@@ -179,11 +196,11 @@ func (rc *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.ToolUseID == "" {
 			in.ToolUseID = use // the matching PreToolUse's id: the app can tie the request to the tool
 		}
-		writeOutput(w, rc.permission(r.Context(), in))
+		reply(rc.permission(r.Context(), in))
 	case "Stop":
-		writeOutput(w, rc.stop(in))
+		reply(rc.stop(in))
 	default:
-		writeOutput(w, nil)
+		reply(nil)
 	}
 }
 
@@ -251,15 +268,6 @@ func (rc *Receiver) log() *slog.Logger {
 		return rc.Log
 	}
 	return slog.Default()
-}
-
-func writeOutput(w http.ResponseWriter, v any) {
-	if v == nil {
-		v = map[string]any{}
-	}
-	b, _ := json.Marshal(v)
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(b)
 }
 
 func loopback(remote string) bool {
