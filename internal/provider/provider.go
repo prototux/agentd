@@ -1,0 +1,244 @@
+// Package provider defines what agentd needs from each coding agent (Claude Code, pi, later Codex,
+// opencode, Hermes) and the registry that maps the API's provider names onto adapters.
+package provider
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"net.prototux/agentd/internal/event"
+)
+
+// Liveness says whether a session has a live process and who runs it.
+type Liveness string
+
+const (
+	Hosted   Liveness = "hosted"   // agentd runs the process
+	Terminal Liveness = "terminal" // live in a terminal agentd does not own
+	Ended    Liveness = "ended"    // no live process
+	Unknown  Liveness = "unknown"
+)
+
+// Drive methods: how a prompt can reach the session.
+const (
+	DriveHosted   = "hosted"
+	DriveTmux     = "tmux"
+	DriveInbox    = "inbox"
+	DriveStopHook = "stophook"
+	DriveNone     = "none"
+)
+
+// Drive is what the app can do with a session right now.
+type Drive struct {
+	// Prompt is one of the Drive* methods.
+	Prompt     string
+	CanApprove bool // permission requests can be answered
+	CanAnswer  bool // questions can be answered
+	CanAbort   bool // the running turn can be interrupted
+}
+
+// Session is one session as listed by an adapter.
+type Session struct {
+	ID       string
+	Provider string // canonical adapter name
+	Title    string
+	Cwd      string
+	// Updated is the last activity (transcript modification time).
+	Updated time.Time
+	// Status is idle, busy or awaiting.
+	Status   string
+	Liveness Liveness
+	Drive    Drive
+	// PID of the live process, 0 when none or unknown.
+	PID int
+	// Path of the transcript file.
+	Path string
+}
+
+// HistoryEntry is one /sessions/:id/history item.
+type HistoryEntry struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+// ListOptions filters Discover.
+type ListOptions struct {
+	Cwd   string // only sessions in this directory, when set
+	Limit int    // at most this many, newest first; <= 0 means no limit
+}
+
+// Follower turns a session's native record stream into messages. The hub calls Poll periodically while
+// someone watches the session and keeps the Follower between watching periods, so a session is never
+// replayed twice.
+type Follower interface {
+	// Poll returns the messages that appeared since the previous call. The first call returns the backlog.
+	Poll(ctx context.Context) ([]event.Message, error)
+}
+
+// PromptRequest is the body of POST /prompt, minus the provider.
+type PromptRequest struct {
+	Text      string
+	SessionID string
+	Cwd       string
+	Force     bool
+	Fork      bool
+}
+
+// Adapter is one coding agent. Methods that drive a session return ErrNotImplemented until the agent
+// supports it.
+type Adapter interface {
+	// Name is the canonical provider name ("claude", "pi").
+	Name() string
+	// Discover lists sessions newest first, with liveness and status filled in.
+	Discover(ctx context.Context, opts ListOptions) ([]Session, error)
+	// Lookup finds one session by id; ok is false when the adapter does not know it.
+	Lookup(ctx context.Context, id string) (s Session, ok bool, err error)
+	// Follow returns a follower for a known session.
+	Follow(ctx context.Context, id string) (Follower, error)
+	// History returns the last limit user/assistant text entries.
+	History(ctx context.Context, id string, limit int) ([]HistoryEntry, error)
+	// Raw returns the last limit native records, for /debug/thread.
+	Raw(ctx context.Context, id string, limit int) ([]any, error)
+	// Info describes the agent for /info.
+	Info(ctx context.Context) Info
+
+	Prompt(ctx context.Context, req PromptRequest) (sessionID string, err error)
+	Interrupt(ctx context.Context, id string) error
+	Permission(ctx context.Context, id, decision string) error
+	Question(ctx context.Context, id string, answers map[string]string) error
+}
+
+// Info is the provider part of /info.
+type Info struct {
+	Email, Organization, SubscriptionType string
+	Model, Version                        string
+}
+
+var (
+	ErrNotFound       = errors.New("Session not found")
+	ErrNotImplemented = errors.New("driving not implemented yet")
+	// ErrSessionLive refuses to drive a session that a terminal owns: driving it would fork it.
+	ErrSessionLive = errors.New("Session is running in a terminal and cannot be driven")
+)
+
+// UnsupportedError is returned for a provider name the API accepts but agentd cannot serve yet.
+type UnsupportedError struct{ Name string }
+
+func (e UnsupportedError) Error() string {
+	return fmt.Sprintf("Provider %q is not supported by agentd yet", e.Name)
+}
+
+// UnknownError is a provider name the API does not accept at all.
+type UnknownError struct {
+	Name      string
+	Supported []string
+}
+
+func (e UnknownError) Error() string {
+	return fmt.Sprintf("Unsupported provider %q. Supported providers: %s", e.Name, strings.Join(e.Supported, ", "))
+}
+
+// Registry maps provider names to adapters.
+type Registry struct {
+	adapters map[string]Adapter
+	order    []string          // registration order, for merged listings
+	aliases  map[string]string // alias -> canonical name
+	planned  []string          // names accepted by the API but not served yet
+}
+
+func NewRegistry() *Registry {
+	return &Registry{adapters: map[string]Adapter{}, aliases: map[string]string{}}
+}
+
+func (r *Registry) Register(a Adapter, aliases ...string) {
+	r.adapters[a.Name()] = a
+	r.order = append(r.order, a.Name())
+	for _, al := range aliases {
+		r.aliases[al] = a.Name()
+	}
+}
+
+// Plan declares a provider name the API accepts but has no adapter yet (codex, ...).
+func (r *Registry) Plan(names ...string) { r.planned = append(r.planned, names...) }
+
+// Accepted lists every name the provider guard lets through, in a stable order.
+func (r *Registry) Accepted() []string {
+	var out []string
+	out = append(out, r.order...)
+	for al := range r.aliases {
+		out = append(out, al)
+	}
+	out = append(out, r.planned...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// Check validates a provider name from a request: nil for "" or a served name, UnsupportedError for a
+// planned one, UnknownError otherwise.
+func (r *Registry) Check(name string) error {
+	if name == "" {
+		return nil
+	}
+	if _, err := r.Get(name); err == nil {
+		return nil
+	}
+	if slices.Contains(r.planned, name) {
+		return UnsupportedError{name}
+	}
+	return UnknownError{Name: name, Supported: r.Accepted()}
+}
+
+// Get returns the adapter for a name or alias.
+func (r *Registry) Get(name string) (Adapter, error) {
+	if c, ok := r.aliases[name]; ok {
+		name = c
+	}
+	if a, ok := r.adapters[name]; ok {
+		return a, nil
+	}
+	if slices.Contains(r.planned, name) {
+		return nil, UnsupportedError{name}
+	}
+	return nil, UnknownError{Name: name, Supported: r.Accepted()}
+}
+
+// All returns the adapters in registration order.
+func (r *Registry) All() []Adapter {
+	out := make([]Adapter, 0, len(r.order))
+	for _, n := range r.order {
+		out = append(out, r.adapters[n])
+	}
+	return out
+}
+
+// Find looks a session up, trying the named provider first and then the others: clients pass the
+// provider they believe a session has, and a wrong guess should not hide it.
+func (r *Registry) Find(ctx context.Context, preferred, id string) (Adapter, Session, error) {
+	adapters := r.All()
+	if preferred != "" {
+		if a, err := r.Get(preferred); err == nil {
+			adapters = slices.DeleteFunc(adapters, func(x Adapter) bool { return x.Name() == a.Name() })
+			adapters = append([]Adapter{a}, adapters...)
+		}
+	}
+	var firstErr error
+	for _, a := range adapters {
+		s, ok, err := a.Lookup(ctx, id)
+		if err != nil {
+			firstErr = cmp.Or(firstErr, err)
+			continue
+		}
+		if ok {
+			return a, s, nil
+		}
+	}
+	if firstErr != nil {
+		return nil, Session{}, firstErr
+	}
+	return nil, Session{}, ErrNotFound
+}
