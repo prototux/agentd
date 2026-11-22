@@ -1,0 +1,150 @@
+{
+ "hooks": {
+  "SessionStart": [
+   {
+    "hooks": [
+     {
+      "type": "command",
+      "command": "curl -s -m 2 -H 'Content-Type: application/json' -H \"X-Agentd-Hook: $AGENTD_HOOK_SECRET\" --data-binary @- http://127.0.0.1:18765/hooks/claude/cmd || true"
+     }
+    ]
+   }
+  ],
+  "SessionEnd": [
+   {
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ],
+  "UserPromptSubmit": [
+   {
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ],
+  "PreToolUse": [
+   {
+    "matcher": "*",
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ],
+  "PostToolUse": [
+   {
+    "matcher": "*",
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ],
+  "PermissionRequest": [
+   {
+    "matcher": "*",
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ],
+  "Notification": [
+   {
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ],
+  "Stop": [
+   {
+    "hooks": [
+     {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/hooks/claude",
+      "timeout": 30,
+      "headers": {
+       "X-Agentd-Hook": "$AGENTD_HOOK_SECRET",
+       "X-Literal": "lit",
+       "X-Unlisted": "$HOME"
+      },
+      "allowedEnvVars": [
+       "AGENTD_HOOK_SECRET"
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}
