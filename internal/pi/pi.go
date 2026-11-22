@@ -45,10 +45,13 @@ type Options struct {
 	// (0: never).
 	ApprovalTimeout time.Duration
 	DefaultCwd      string
-	Sink            provider.Sink
-	Broker          *approval.Broker
-	Tmux            *inject.Tmux
-	Log             *slog.Logger
+	// Extension is where the approval extension is written and loaded from (-e) for every hosted pi;
+	// empty: none (tests with the fake pi).
+	Extension string
+	Sink      provider.Sink
+	Broker    *approval.Broker
+	Tmux      *inject.Tmux
+	Log       *slog.Logger
 }
 
 type Adapter struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -183,5 +184,81 @@ func TestHostedPiApprovalTimeout(t *testing.T) {
 	}
 	if r := lastResult(untilN(t, h, id, isResult, 2)); r.Text != "picked: <nil>" {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// S8: every hosted pi loads the approval extension agentd wrote, and its confirm reads as the tool call.
+func TestHostedPiLoadsApprovalExtension(t *testing.T) {
+	ext := filepath.Join(t.TempDir(), "agentd", "pi-approval.ts")
+	a, h, root := hostedPiAdapter(t, func(o *Options) { o.Extension = ext })
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "args", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := lastResult(untilN(t, h, id, isResult, 1)); !strings.Contains(r.Text, " -e "+ext) {
+		t.Fatalf("%+v", r)
+	}
+	if b, err := os.ReadFile(ext); err != nil || string(b) != string(approvalExtension) {
+		t.Fatalf("extension not written: %v", err)
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "gate", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	msgs := untilN(t, h, id, func(m event.Message) bool { _, ok := m.(event.PermissionRequest); return ok }, 1)
+	if pr := msgs[len(msgs)-1].(event.PermissionRequest); pr.ToolName != "bash" || pr.Detail != "rm -rf build" {
+		t.Fatalf("%+v", pr)
+	}
+	if err := a.Permission(ctx, id, "", "deny"); err != nil {
+		t.Fatal(err)
+	}
+	msgs = untilN(t, h, id, isResult, 2)
+	if r := lastResult(msgs); r.Text != "confirmed: false" {
+		t.Fatalf("%+v", r)
+	}
+	for _, m := range msgs {
+		if pr, ok := m.(event.PermissionResult); ok && (pr.Decision != "denied" || pr.Summary != "rm -rf build") {
+			t.Fatalf("%+v", pr)
+		}
+	}
+
+	// A hosted pi does not start when the extension cannot be written.
+	blocked := filepath.Join(t.TempDir(), "file")
+	os.WriteFile(blocked, nil, 0o600)
+	a.opts.Extension = filepath.Join(blocked, "pi-approval.ts")
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "hi", Cwd: root}); err == nil {
+		t.Fatal("started without its approval extension")
+	}
+}
+
+func TestInstallExtension(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfg", "pi-approval.ts")
+	if err := InstallExtension(path); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(path)
+	di, _ := os.Stat(filepath.Dir(path))
+	if fi.Mode().Perm() != 0o600 || di.Mode().Perm() != 0o700 {
+		t.Fatalf("modes %v %v", fi.Mode(), di.Mode())
+	}
+	// Changed or loosened copies are put back.
+	os.WriteFile(path, []byte("export default function () {}\n"), 0o644)
+	if err := InstallExtension(path); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	fi, _ = os.Stat(path)
+	if string(b) != string(approvalExtension) || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("not rewritten: %v", fi.Mode())
+	}
+	os.Chmod(path, 0o644)
+	if err := InstallExtension(path); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ = os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
+		t.Fatalf("temporary files left: %v", entries)
 	}
 }

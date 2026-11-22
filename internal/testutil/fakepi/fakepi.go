@@ -2,6 +2,8 @@
 // follow testdata/pi/rpc-fake-model.jsonl (docs/server-protocols.md §7). A test binary becomes the fake
 // when TestMain calls Main with AGENTD_FAKE=pi. Prompts pick the script:
 //
+//	contains "args"     "args: <its command line arguments>"
+//	contains "gate"     the agentd approval extension's confirm for bash, then "confirmed: <bool>"
 //	contains "confirm"  an extension confirm dialog, then "confirmed: <bool>"
 //	contains "pick"     an extension select dialog, then "picked: <value>"
 //	contains "sleep"    a bash tool call that runs until abort
@@ -132,6 +134,11 @@ func (f *fake) turn(prompt string) {
 	f.emit(map[string]any{"type": "turn_start"})
 	aborted := false
 	switch {
+	case strings.Contains(prompt, "args"):
+		f.text("args: " + strings.Join(os.Args[1:], " "))
+	case strings.Contains(prompt, "gate"):
+		r := f.dialog(map[string]any{"method": "confirm", "title": "bash", "message": "rm -rf build"})
+		f.text(fmt.Sprintf("confirmed: %v", r["confirmed"]))
 	case strings.Contains(prompt, "confirm"):
 		r := f.dialog(map[string]any{"method": "confirm", "title": "Allow bash?", "message": "echo hi", "timeout": 60000})
 		f.text(fmt.Sprintf("confirmed: %v", r["confirmed"]))

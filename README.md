@@ -33,3 +33,7 @@ Hosted sessions: a permission request or question the phone leaves unanswered fo
 `30m`, `0` = never) is denied (Claude Code gets a deny saying the phone did not answer; pi's confirm gets
 `false`, its other dialogs are cancelled) and its card closes with `permission_result` decision `expired`.
 Terminal sessions keep `--hook-wait`.
+
+Hosted pi loads agentd's approval extension (`-e ~/.config/agentd/pi-approval.ts`, embedded in the binary,
+rewritten 0600 whenever it differs): `bash`, `powershell`, `write` and `edit` calls ask the phone first and are
+blocked unless allowed. A hosted pi does not start when the file cannot be written.

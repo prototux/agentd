@@ -94,6 +94,13 @@ func (a *Adapter) startPi(id, cwd, resumePath, forkPath, model string) (*hostedP
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	if a.opts.Extension != "" {
+		// Without its approval extension a hosted pi would run every tool unasked: do not start it.
+		if err := InstallExtension(a.opts.Extension); err != nil {
+			return nil, err
+		}
+		args = append(args, "-e", a.opts.Extension)
+	}
 	cmd := exec.Command(a.opts.Bin, args...)
 	cmd.Dir = cwd
 	cmd.Env = provider.ChildEnv(a.opts.HostEnv)
@@ -469,6 +476,9 @@ func (h *hostedPi) dialog(ev rpcLine) {
 	switch ev.Method {
 	case "confirm":
 		req.Description, req.Input = text, map[string]any{"message": text}
+		if key, ok := gatedTools[ev.Title]; ok { // the approval extension: title tool, message command or path
+			req.Input = map[string]any{key: text}
+		}
 	case "select", "input", "editor":
 		q := event.Question{Question: firstNonEmpty(ev.Title, "pi asks")}
 		for _, o := range ev.Options {

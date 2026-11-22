@@ -117,8 +117,16 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	})
 	pa := pi.New(pi.Options{
 		Dir: s.PiDir, Bin: s.PiBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
+		Extension: s.PiExtension,
 		Sink: h, Broker: broker, Tmux: tmux, Log: log,
 	})
+	if s.PiExtension != "" {
+		// Written again before each hosted pi starts, which refuses to start without it; this only
+		// reports a problem early.
+		if err := pi.InstallExtension(s.PiExtension); err != nil {
+			log.Error("hosted pi sessions cannot start", "err", err)
+		}
+	}
 	receiver.Hosted = ca.IsHosted
 	reg = provider.NewRegistry()
 	reg.Register(ca, "claude-sync")
