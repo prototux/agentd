@@ -36,6 +36,11 @@ const (
 	// staleAfter: an unfinished agent of a session with no process that has written nothing for this
 	// long was interrupted. Long tool calls (a 30 min build) stay under it.
 	staleAfter = 45 * time.Minute
+	// staleLiveAfter is the same bound while the session still has a process: an agent stopped in a
+	// terminal that stays open writes nothing more and may get no notification. It is longer, as a live
+	// agent may wait for the owner's permission answer without writing.
+	staleLiveAfter = 2 * time.Hour
+	maxNotes       = 4096 // task notifications remembered per session
 )
 
 type agentMeta struct {
@@ -126,6 +131,7 @@ func firstLine(s string) string {
 // journalRecord is one line of a workflow run's journal.jsonl.
 type journalRecord struct {
 	Type    string          `json:"type"`
+	Key     string          `json:"key"` // the agent call's cache key: a retry starts it again
 	AgentID string          `json:"agentId"`
 	Label   string          `json:"label"`
 	Phase   string          `json:"phase"`
@@ -136,6 +142,8 @@ type journalAgent struct {
 	label, phase string
 	ended        bool
 	failed       bool
+	// superseded: a later "started" of the same key (a retry, or a resumed run) replaced this agent.
+	superseded bool
 }
 
 // runFile is the part of workflows/<runId>.json agentd reads.
@@ -169,16 +177,42 @@ type progressItem struct {
 
 // runScan is what the tracker keeps of one workflow run.
 type runScan struct {
-	id        string
-	journal   jsonl.Tailer
-	order     []string // agent ids in start order
-	agents    map[string]*journalAgent
-	lastPhase string
+	id         string
+	journal    jsonl.Tailer
+	order      []string // agent ids in start order
+	agents     map[string]*journalAgent
+	byKey      map[string]string // agent id per journal key
+	lastPhase  string
+	journalMod time.Time
+	mod        time.Time // the latest write seen in the run: its directory, journal or summary
 
 	file      *runFile
 	fileStamp [2]int64 // size and mtime of the parsed file
 	progress  map[string]progressItem
 	name      string // from the script file name, until the summary names the run
+}
+
+// summary is the run's summary file, unless the journal was written after it: then it is left from
+// an earlier attempt of a run that was resumed, and says nothing of the attempt in progress. Claude
+// Code writes the summary after the journal's last line.
+func (r *runScan) summary() *runFile {
+	if r.file == nil || r.journalMod.After(time.Unix(0, r.fileStamp[1])) {
+		return nil
+	}
+	return r.file
+}
+
+// hidden reports whether an agent of the run is left out: replaced by a retry of its call, or, once
+// the run's summary lists its agents, not one of them (an earlier attempt's).
+func (r *runScan) hidden(id string) bool {
+	if ja := r.agents[id]; ja != nil && ja.superseded {
+		return true
+	}
+	if f := r.summary(); f != nil && len(r.progress) > 0 {
+		_, listed := r.progress[id]
+		return !listed
+	}
+	return false
 }
 
 type agentTracker struct {
@@ -188,6 +222,107 @@ type agentTracker struct {
 	mu     sync.Mutex
 	agents map[string]*agentScan
 	runs   map[string]*runScan
+	parent parentScan
+}
+
+// parentScan reads the session's own transcript for what ends its agents from outside: Claude Code's
+// task notifications (an agent or a workflow stopped: completed, failed, killed, stopped) and the
+// Workflow tool's launch result, which gives the task id of a run. Only those lines are decoded.
+type parentScan struct {
+	tail    jsonl.Tailer
+	notes   map[string]taskNote // by task id: an agent id, or a workflow's task id
+	runTask map[string]string   // task id per run id
+}
+
+type taskNote struct {
+	status string
+	at     time.Time
+}
+
+var (
+	notificationMark = []byte("<task-notification>")
+	runIDMark        = []byte(`"runId"`)
+)
+
+func (p *parentScan) scan(path string) {
+	if p.notes == nil {
+		p.notes, p.runTask = map[string]taskNote{}, map[string]string{}
+		p.tail.OnReset = func() { clear(p.notes); clear(p.runTask) }
+	}
+	p.tail.Path = path
+	_, _ = p.tail.Each(p.feed)
+}
+
+func (p *parentScan) feed(line []byte) {
+	notification, launch := bytes.Contains(line, notificationMark), bytes.Contains(line, runIDMark)
+	if !notification && !launch {
+		return
+	}
+	var r struct {
+		record
+		Content json.RawMessage `json:"content"` // a queue-operation's text
+	}
+	if json.Unmarshal(line, &r) != nil {
+		return
+	}
+	if launch && r.Type == "user" && len(r.ToolUseResult) > 0 {
+		var res struct {
+			TaskID string `json:"taskId"`
+			RunID  string `json:"runId"`
+		}
+		if json.Unmarshal(r.ToolUseResult, &res) == nil && res.TaskID != "" && res.RunID != "" && len(p.runTask) < maxNotes {
+			p.runTask[res.RunID] = res.TaskID
+		}
+	}
+	if !notification {
+		return
+	}
+	// Only the notification itself: a record that starts with it. The same text quoted in a tool
+	// result (a transcript read by a tool) is not one.
+	var text string
+	switch {
+	case r.Type == "queue-operation":
+		_ = json.Unmarshal(r.Content, &text)
+	case r.Type == "user" && r.Message != nil:
+		_ = json.Unmarshal(r.Message.Content, &text)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(text), "<task-notification>") {
+		return
+	}
+	at, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
+	id, status := tagText(text, "task-id"), tagText(text, "status")
+	if id == "" || status == "" {
+		return
+	}
+	if _, known := p.notes[id]; !known && len(p.notes) >= maxNotes {
+		return
+	}
+	if old, ok := p.notes[id]; !ok || !at.Before(old.at) {
+		p.notes[id] = taskNote{status: status, at: at}
+	}
+}
+
+// tagText is the text of the first <tag>…</tag> in s.
+func tagText(s, tag string) string {
+	_, rest, ok := strings.Cut(s, "<"+tag+">")
+	if !ok {
+		return ""
+	}
+	v, _, ok := strings.Cut(rest, "</"+tag+">")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// note is the latest task notification of an agent or a run's task, if it came at or after since: an
+// agent that wrote again after its notification was resumed.
+func (p *parentScan) note(taskID string, since time.Time) (taskNote, bool) {
+	n, ok := p.notes[taskID]
+	if !ok || n.at.Before(since) {
+		return taskNote{}, false
+	}
+	return n, true
 }
 
 func (a *Adapter) sessionDir(id string) (string, bool) {
@@ -295,6 +430,7 @@ func (t *agentTracker) Poll(_ context.Context) ([]event.Agent, []event.Workflow,
 	if !ok {
 		return nil, nil, nil
 	}
+	t.parent.scan(dir + ".jsonl")
 	foundAgents, foundRuns := discover(dir)
 	for id := range t.agents {
 		if _, ok := foundAgents[id]; !ok {
@@ -315,14 +451,15 @@ func (t *agentTracker) Poll(_ context.Context) ([]event.Agent, []event.Workflow,
 		s.mod = f.mod
 		s.scan()
 	}
-	for id := range foundRuns {
+	for id, mod := range foundRuns {
 		r := t.runs[id]
 		if r == nil {
-			r = &runScan{id: id, agents: map[string]*journalAgent{}, progress: map[string]progressItem{}}
+			r = &runScan{id: id, agents: map[string]*journalAgent{}, byKey: map[string]string{}, progress: map[string]progressItem{}}
 			r.journal.Path = filepath.Join(dir, "subagents", "workflows", id, "journal.jsonl")
 			t.runs[id] = r
 		}
 		r.scan(dir)
+		r.mod = later(mod, r.journalMod)
 	}
 	return t.snapshot()
 }
@@ -341,9 +478,14 @@ func (s *agentScan) scan() {
 
 func (r *runScan) scan(dir string) {
 	if r.journal.OnReset == nil {
-		r.journal.OnReset = func() { r.order, r.agents, r.lastPhase = nil, map[string]*journalAgent{}, "" }
+		r.journal.OnReset = func() {
+			r.order, r.agents, r.byKey, r.lastPhase = nil, map[string]*journalAgent{}, map[string]string{}, ""
+		}
 	}
 	_, _ = r.journal.Each(r.feedJournal) // a run may have no journal yet, or only its summary
+	if fi, err := os.Stat(r.journal.Path); err == nil {
+		r.journalMod = fi.ModTime()
+	}
 	path := filepath.Join(dir, "workflows", r.id+".json")
 	// The summary is written once at the end, possibly in place: parse it again whenever it changes,
 	// and keep the previous parse while a write leaves it incomplete.
@@ -392,6 +534,14 @@ func (r *runScan) feedJournal(line []byte) {
 		if j.Phase != "" {
 			r.lastPhase = j.Phase
 		}
+		if j.Key != "" {
+			if prev, ok := r.byKey[j.Key]; ok && prev != j.AgentID {
+				if pa := r.agents[prev]; pa != nil {
+					pa.superseded = true
+				}
+			}
+			r.byKey[j.Key] = j.AgentID
+		}
 	case "result":
 		ja.ended, ja.failed = true, hasValue(j.Error)
 	case "error", "failed", "failure":
@@ -409,24 +559,32 @@ func terminalStatus(s string) bool { return s != "" && s != "running" && s != "p
 
 // snapshot builds the agents and workflows from what the scans hold.
 func (t *agentTracker) snapshot() ([]event.Agent, []event.Workflow, error) {
-	live := t.a.parentLive(t.id)
+	limit := staleAfter
+	if t.a.parentLive(t.id) {
+		limit = staleLiveAfter
+	}
 	now := time.Now()
-	stale := func(at time.Time) bool { return !live && now.Sub(at) > staleAfter }
+	stale := func(at time.Time) bool { return now.Sub(at) > limit }
+	hidden := func(runID, id string) bool { r := t.runs[runID]; return r != nil && r.hidden(id) }
 
 	var agents []event.Agent
 	seen := map[string]bool{}
 	for id, s := range t.agents {
 		seen[id] = true
+		if s.runID != "" && hidden(s.runID, id) {
+			continue
+		}
 		agents = append(agents, t.agent(s, stale))
 	}
-	// Workflow agents the journal started before their transcript appeared.
+	// Workflow agents the journal started before their transcript appeared: the journal's last write is
+	// their activity, so they too go stale.
 	for _, r := range t.runs {
 		for _, id := range r.order {
-			if seen[id] {
+			if seen[id] || r.hidden(id) {
 				continue
 			}
 			seen[id] = true
-			agents = append(agents, t.agent(&agentScan{id: id, runID: r.id}, stale))
+			agents = append(agents, t.agent(&agentScan{id: id, runID: r.id, mod: r.journalMod}, stale))
 		}
 	}
 	slices.SortFunc(agents, func(x, y event.Agent) int {
@@ -441,7 +599,7 @@ func (t *agentTracker) snapshot() ([]event.Agent, []event.Workflow, error) {
 	}
 	var runs []event.Workflow
 	for _, r := range t.runs {
-		runs = append(runs, r.workflow(byRun[r.id], stale))
+		runs = append(runs, r.workflow(byRun[r.id], t.runNote(r), stale))
 	}
 	slices.SortFunc(runs, func(x, y event.Workflow) int {
 		return cmpStrings(x.StartedAt, y.StartedAt, x.RunID, y.RunID)
@@ -471,6 +629,13 @@ func (t *agentTracker) agent(s *agentScan, stale func(time.Time) bool) event.Age
 	ag.State = event.AgentRunning
 	if sum.finished {
 		ag.State, ag.EndedAt = event.AgentDone, ag.UpdatedAt
+	} else if n, ok := t.parent.note(s.id, sum.updated); ok && s.runID == "" {
+		// Stopped without a final answer (killed, stopped, interrupted), or a final answer the
+		// transcript does not end on: the parent's notification tells.
+		ag.State, ag.EndedAt = event.AgentFailed, event.Timestamp(n.at)
+		if n.status == "completed" {
+			ag.State = event.AgentDone
+		}
 	}
 	activity := later(sum.updated, s.mod)
 	if s.runID != "" {
@@ -484,9 +649,7 @@ func (t *agentTracker) agent(s *agentScan, stale func(time.Time) bool) event.Age
 				ja = *j
 			}
 			p = r.progress[s.id]
-			if r.file != nil {
-				runStatus = r.file.Status
-			}
+			runStatus = r.status(t.runNote(r))
 		}
 		ag.Phase = firstNonEmpty(ja.phase, ag.Phase, p.PhaseTitle)
 		ag.Description = firstNonEmpty(ag.Description, ja.label, p.Label)
@@ -534,10 +697,34 @@ func (t *agentTracker) agent(s *agentScan, stale func(time.Time) bool) event.Age
 	return ag
 }
 
-func (r *runScan) workflow(agents []event.Agent, stale func(time.Time) bool) event.Workflow {
+// runNote is the task notification of a run's Workflow call that came after the run's last write.
+func (t *agentTracker) runNote(r *runScan) *taskNote {
+	task, ok := t.parent.runTask[r.id]
+	if !ok {
+		return nil
+	}
+	if n, ok := t.parent.note(task, r.journalMod); ok {
+		return &n
+	}
+	return nil
+}
+
+// status is the run's own status: its summary's, else the one its task notification gave (a run
+// stopped or killed before it wrote a summary), else "".
+func (r *runScan) status(n *taskNote) string {
+	if f := r.summary(); f != nil {
+		return f.Status
+	}
+	if n != nil {
+		return n.status
+	}
+	return ""
+}
+
+func (r *runScan) workflow(agents []event.Agent, n *taskNote, stale func(time.Time) bool) event.Workflow {
 	w := event.Workflow{RunID: r.id, Name: r.name, Phases: []event.WorkflowPhase{}, Status: "running", CurrentPhase: r.lastPhase}
 	running := false
-	var first, last time.Time
+	first, last := time.Time{}, r.mod // a run whose agents have no transcript yet goes stale too
 	for _, ag := range agents {
 		switch ag.State {
 		case event.AgentDone:
@@ -556,7 +743,10 @@ func (r *runScan) workflow(agents []event.Agent, stale func(time.Time) bool) eve
 	}
 	w.AgentsTotal = len(agents)
 	w.StartedAt = event.Timestamp(first)
-	if f := r.file; f != nil {
+	if r.file != nil {
+		w.Name = firstNonEmpty(r.file.WorkflowName, w.Name) // an earlier attempt's summary still names it
+	}
+	if f := r.summary(); f != nil {
 		w.Name = firstNonEmpty(f.WorkflowName, w.Name)
 		w.Summary = f.Summary
 		if f.Phases != nil {
@@ -578,8 +768,11 @@ func (r *runScan) workflow(agents []event.Agent, stale func(time.Time) bool) eve
 				}
 			}
 		}
+	} else if n != nil {
+		w.Status = n.status
+		w.EndedAt = event.Timestamp(n.at)
 	} else if !running && !last.IsZero() && stale(last) {
-		w.Status = "interrupted" // no summary, nothing running, and the session has no process
+		w.Status = "interrupted" // no summary, nothing running, and nothing written for long
 	}
 	return w
 }

@@ -172,8 +172,10 @@ func TestAgentsOfEndedSessionGoStale(t *testing.T) {
 	// No process for the session any more (its registry entry is gone), and nothing written for an hour.
 	os.Remove(filepath.Join(a.opts.Home, "sessions", strconv.Itoa(tuiPID)+".json"))
 	old := time.Now().Add(-2 * staleAfter)
-	busy := filepath.Join(dir, "subagents", "workflows", liveRun, "agent-"+liveBusy+".jsonl")
-	os.Chtimes(busy, old, old)
+	wl := filepath.Join(dir, "subagents", "workflows", liveRun)
+	for _, p := range []string{filepath.Join(wl, "agent-"+liveBusy+".jsonl"), filepath.Join(wl, "journal.jsonl"), wl} {
+		os.Chtimes(p, old, old) // the run's own writes count too
+	}
 	agents, runs := pollAgents(t, a)
 	if agents[liveBusy].State != event.AgentFailed || runs[liveRun].Status != "interrupted" || runs[liveRun].AgentsFailed != 1 {
 		t.Fatalf("stale: %+v %+v", agents[liveBusy], runs[liveRun])
@@ -266,4 +268,175 @@ func must[T any](v T, err error) T {
 		panic(err)
 	}
 	return v
+}
+
+func appendLines(t *testing.T, p string, lines ...string) {
+	t.Helper()
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for _, l := range lines {
+		if _, err := f.WriteString(l + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func notification(kind, at, taskID, status string) string {
+	text := `<task-notification>\n<task-id>` + taskID + `</task-id>\n<status>` + status + `</status>\n<summary>Agent \"x\" stopped</summary>\n</task-notification>`
+	if kind == "queue-operation" {
+		return `{"type":"queue-operation","operation":"enqueue","timestamp":"` + at + `","content":"` + text + `"}`
+	}
+	return `{"type":"user","timestamp":"` + at + `","message":{"role":"user","content":"` + text + `"}}`
+}
+
+// An Agent tool subagent stopped inside a terminal that stays open never writes a final answer: the
+// parent's task notification ends it, and a later write (the agent resumed) makes it run again.
+func TestSubagentEndsAtParentNotification(t *testing.T) {
+	a, dir := agentsHome(t)
+	parent := dir + ".jsonl"
+	agent := filepath.Join(dir, "subagents", "agent-"+subagentID+".jsonl")
+	tool := func(at string) string {
+		return `{"isSidechain":true,"type":"assistant","timestamp":"` + at + `","message":{"role":"assistant","id":"m` + at[17:19] + `","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_x","name":"Bash","input":{"command":"make"}}]}}`
+	}
+	appendLines(t, agent, tool("2026-11-22T15:30:00.000Z"))
+	tr, _ := a.TrackAgents(context.Background(), tuiID)
+	poll := func() event.Agent { ag, _ := pollTracker(t, tr.(*agentTracker)); return ag[subagentID] }
+	if ag := poll(); ag.State != event.AgentRunning {
+		t.Fatalf("on a tool call: %+v", ag)
+	}
+	// The same text quoted in a tool result (a transcript read by a tool) is no notification.
+	appendLines(t, parent, `{"type":"user","timestamp":"2026-11-22T15:31:00.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"<task-notification>\n<task-id>`+subagentID+`</task-id>\n<status>killed</status>"}]}}`)
+	if ag := poll(); ag.State != event.AgentRunning {
+		t.Fatalf("quoted notification ended it: %+v", ag)
+	}
+	appendLines(t, parent, notification("queue-operation", "2026-11-22T15:31:05.000Z", subagentID, "killed"))
+	if ag := poll(); ag.State != event.AgentFailed || ag.EndedAt != "2026-11-22T15:31:05.000Z" {
+		t.Fatalf("killed: %+v", ag)
+	}
+	appendLines(t, agent, tool("2026-11-22T15:32:00.000Z"))
+	if ag := poll(); ag.State != event.AgentRunning {
+		t.Fatalf("resumed after its notification: %+v", ag)
+	}
+	appendLines(t, parent, notification("user", "2026-11-22T15:33:00.000Z", subagentID, "completed"))
+	if ag := poll(); ag.State != event.AgentDone {
+		t.Fatalf("completed: %+v", ag)
+	}
+}
+
+// With the session's process still there, an agent that wrote nothing for staleLiveAfter is ended too,
+// and a journal-only agent (no transcript yet) or an empty run goes stale by the journal's last write.
+func TestAgentsGoStaleWithLiveParentAndWithoutTranscript(t *testing.T) {
+	a, dir := agentsHome(t)
+	wl := filepath.Join(dir, "subagents", "workflows", liveRun)
+	busy := filepath.Join(wl, "agent-"+liveBusy+".jsonl")
+	set := func(p string, ago time.Duration) {
+		at := time.Now().Add(-ago)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(busy, time.Hour)
+	if ag, _ := pollAgents(t, a); ag[liveBusy].State != event.AgentRunning {
+		t.Fatalf("1 h quiet, live session: %+v", ag[liveBusy])
+	}
+	set(busy, staleLiveAfter+time.Minute)
+	set(filepath.Join(wl, "journal.jsonl"), staleLiveAfter+time.Minute)
+	set(wl, staleLiveAfter+time.Minute)
+	if ag, runs := pollAgents(t, a); ag[liveBusy].State != event.AgentFailed || runs[liveRun].Status != "interrupted" {
+		t.Fatalf("past the live bound: %+v %+v", ag[liveBusy], runs[liveRun])
+	}
+
+	// A journal-only agent and a run that only launched, in a session with no process.
+	os.Remove(filepath.Join(a.opts.Home, "sessions", strconv.Itoa(tuiPID)+".json"))
+	appendLines(t, filepath.Join(wl, "journal.jsonl"), `{"type":"started","key":"v2:live2","agentId":"a0000000000000006","label":"fix","phase":"Fix"}`)
+	empty := filepath.Join(dir, "subagents", "workflows", "wf_fixture-empty")
+	os.MkdirAll(empty, 0o755)
+	appendLines(t, filepath.Join(empty, "journal.jsonl"), `{"type":"launched"}`)
+	if ag, runs := pollAgents(t, a); ag["a0000000000000006"].State != event.AgentRunning || runs["wf_fixture-empty"].Status != "running" {
+		t.Fatalf("just written: %+v %+v", ag["a0000000000000006"], runs["wf_fixture-empty"])
+	}
+	set(filepath.Join(wl, "journal.jsonl"), 2*staleAfter)
+	set(filepath.Join(empty, "journal.jsonl"), 2*staleAfter)
+	set(empty, 2*staleAfter)
+	if ag, runs := pollAgents(t, a); ag["a0000000000000006"].State != event.AgentFailed || runs["wf_fixture-empty"].Status != "interrupted" {
+		t.Fatalf("stale journal: %+v %+v", ag["a0000000000000006"], runs["wf_fixture-empty"])
+	}
+}
+
+// A retried agent call (same journal key, new agent id) replaces the earlier agent; once the summary
+// lists the run's agents, an earlier attempt's agents are left out too (real runs show both).
+func TestRetriedWorkflowAgentsAreLeftOut(t *testing.T) {
+	a, dir := agentsHome(t)
+	wl := filepath.Join(dir, "subagents", "workflows", liveRun)
+	appendLines(t, filepath.Join(wl, "journal.jsonl"), `{"type":"started","key":"v2:live1","agentId":"a0000000000000007","label":"live review","phase":"Review"}`)
+	ag, runs := pollAgents(t, a)
+	if _, ok := ag[liveBusy]; ok || ag["a0000000000000007"].State != event.AgentRunning {
+		t.Fatalf("retry: %+v", ag)
+	}
+	if w := runs[liveRun]; w.AgentsTotal != 2 || w.AgentsDone != 1 || w.AgentsFailed != 0 {
+		t.Fatalf("retry counts: %+v", w)
+	}
+	// An earlier attempt's agent with another key, not in the finished run's summary.
+	wd := filepath.Join(dir, "subagents", "workflows", doneRun)
+	journal := filepath.Join(wd, "journal.jsonl")
+	appendLines(t, journal, `{"type":"started","key":"v2:old","agentId":"a0000000000000008","label":"old","phase":"Build"}`)
+	summary := filepath.Join(dir, "workflows", doneRun+".json")
+	now := time.Now()
+	os.Chtimes(journal, now.Add(-time.Minute), now.Add(-time.Minute))
+	os.Chtimes(summary, now, now)
+	ag, runs = pollAgents(t, a)
+	if _, ok := ag["a0000000000000008"]; ok {
+		t.Fatalf("earlier attempt's agent shown: %+v", ag["a0000000000000008"])
+	}
+	if w := runs[doneRun]; w.Status != "completed" || w.AgentsTotal != 2 || w.AgentsFailed != 0 {
+		t.Fatalf("finished run: %+v", w)
+	}
+}
+
+// A summary older than the journal is left from an earlier attempt of a resumed run: the run is running
+// again, and its new agents are not failed by the old status.
+func TestResumedRunIgnoresOldSummary(t *testing.T) {
+	a, dir := agentsHome(t)
+	summary := filepath.Join(dir, "workflows", liveRun+".json")
+	os.WriteFile(summary, []byte(`{"workflowName":"named","status":"failed","agentCount":2,"startTime":1,"durationMs":5}`), 0o600)
+	journal := filepath.Join(dir, "subagents", "workflows", liveRun, "journal.jsonl")
+	now := time.Now()
+	os.Chtimes(summary, now.Add(-time.Minute), now.Add(-time.Minute))
+	os.Chtimes(journal, now, now)
+	ag, runs := pollAgents(t, a)
+	if w := runs[liveRun]; w.Status != "running" || w.EndedAt != "" || w.Name != "named" {
+		t.Fatalf("resumed run: %+v", w)
+	}
+	if ag[liveBusy].State != event.AgentRunning {
+		t.Fatalf("resumed run's agent: %+v", ag[liveBusy])
+	}
+	// The summary written again at the end counts.
+	os.Chtimes(summary, now.Add(time.Second), now.Add(time.Second))
+	if _, runs := pollAgents(t, a); runs[liveRun].Status != "failed" {
+		t.Fatalf("new summary: %+v", runs[liveRun])
+	}
+}
+
+// A run stopped before it wrote a summary ends at its Workflow call's task notification, which the
+// launch result ties to the run.
+func TestRunEndsAtItsTaskNotification(t *testing.T) {
+	a, dir := agentsHome(t)
+	parent := dir + ".jsonl"
+	appendLines(t, parent, `{"type":"user","timestamp":"2026-11-22T16:00:00.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_wf","content":"Workflow launched in background."}]},"toolUseResult":{"status":"async_launched","taskId":"wtask0001","runId":"`+liveRun+`"}}`)
+	if _, runs := pollAgents(t, a); runs[liveRun].Status != "running" {
+		t.Fatalf("launched: %+v", runs[liveRun])
+	}
+	// The notification must be later than the journal's last write: use the present.
+	at := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
+	appendLines(t, parent, notification("queue-operation", at, "wtask0001", "killed"))
+	ag, runs := pollAgents(t, a)
+	if w := runs[liveRun]; w.Status != "killed" || w.EndedAt == "" {
+		t.Fatalf("killed run: %+v", w)
+	}
+	if ag[liveBusy].State != event.AgentFailed || ag[liveDone].State != event.AgentDone {
+		t.Fatalf("agents of the killed run: %+v %+v", ag[liveBusy], ag[liveDone])
+	}
 }
