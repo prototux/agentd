@@ -367,6 +367,9 @@ func TestTerminalDelivery(t *testing.T) {
 	if err := a.Interrupt(ctx, "term"); err != nil || calls[2] != "send-keys -t %7 Escape" {
 		t.Fatalf("interrupt %v %v", err, calls)
 	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "forced", SessionID: "term", Force: true}); err != provider.ErrSessionLive || a.IsHosted("term") || len(calls) != 3 {
+		t.Fatalf("force with tmux: %v, hosted %v, calls %v", err, a.IsHosted("term"), calls)
+	}
 
 	// Never typed while a dialog may be open: the hooks saw one, or a PermissionRequest waits.
 	hk["term/dialog"] = true
@@ -423,6 +426,10 @@ func TestTerminalDelivery(t *testing.T) {
 	}
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: "term"}); err != provider.ErrSessionLive {
 		t.Fatalf("no method: %v", err)
+	}
+	// S8: force never hosts a session that runs in a terminal.
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: "term", Force: true}); err != provider.ErrSessionLive || a.IsHosted("term") {
+		t.Fatalf("force: %v, hosted %v", err, a.IsHosted("term"))
 	}
 }
 

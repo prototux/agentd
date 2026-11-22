@@ -26,8 +26,9 @@ var errNoHosting = errors.New("agentd cannot host sessions in this mode")
 //   - a hosted session: its process (queued behind a running turn);
 //   - fork: a hosted copy under a new id (--fork-session), whatever runs the original;
 //   - a terminal session: typed into its tmux pane, posted to its inbox, or queued for its Stop hook;
-//     force hosts it anyway (two processes on one transcript: only when the owner asks);
-//   - an ended session: resumed as a hosted process under the same id.
+//     never hosted, even with force (409 session_live);
+//   - an ended session: resumed as a hosted process under the same id; one of unknown liveness only
+//     with force.
 func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (string, error) {
 	if req.SessionID == "" {
 		return a.startNew(ctx, req)
@@ -54,6 +55,9 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 		return a.startFork(ctx, s, req)
 	case s.Liveness == provider.Terminal && !req.Force:
 		return s.ID, a.deliver(ctx, s, req)
+	}
+	if err := provider.Hostable(s, req.Force); err != nil {
+		return "", err
 	}
 	return a.startResume(ctx, s, req)
 }
@@ -120,8 +124,8 @@ func (a *Adapter) startResume(ctx context.Context, s provider.Session, req provi
 	if err != nil {
 		return "", err
 	}
-	if s.Liveness == provider.Terminal {
-		a.log().Warn("hosting a session that also runs in a terminal (force)", "session", s.ID)
+	if s.Liveness == provider.Unknown {
+		a.log().Warn("hosting a session of unknown liveness (force)", "session", s.ID)
 	}
 	return s.ID, h.prompt(req.Text)
 }

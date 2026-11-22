@@ -580,6 +580,9 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 		}
 		return "", provider.ErrSessionLive
 	}
+	if err := provider.Hostable(s, req.Force); err != nil {
+		return "", err
+	}
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
 	if h, ok := a.hostedSession(s.ID); ok {

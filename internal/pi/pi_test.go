@@ -106,7 +106,20 @@ func TestLiveByCwd(t *testing.T) {
 	if _, err := a.Prompt(context.Background(), provider.PromptRequest{Text: "x", SessionID: fixtureID}); err != provider.ErrSessionLive {
 		t.Fatalf("prompt: %v", err)
 	}
+	// S8: force never hosts a session that runs in a terminal, even where agentd could host.
+	a.opts.Sink, a.opts.Bin = nopSink{}, "/nonexistent/pi"
+	if _, err := a.Prompt(context.Background(), provider.PromptRequest{Text: "x", SessionID: fixtureID, Force: true}); err != provider.ErrSessionLive {
+		t.Fatalf("force: %v", err)
+	}
+	if a.IsHosted(fixtureID) {
+		t.Fatal("hosted")
+	}
 }
+
+type nopSink struct{}
+
+func (nopSink) Publish(string, ...event.Message) {}
+func (nopSink) Touch(context.Context, string)    {}
 
 func TestIDFromName(t *testing.T) {
 	if got := idFromName("/x/2026-11-22T15-59-00-383Z_" + fixtureID + ".jsonl"); got != fixtureID {

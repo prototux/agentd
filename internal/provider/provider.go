@@ -85,8 +85,9 @@ type PromptRequest struct {
 	Text      string
 	SessionID string
 	Cwd       string
-	// Force hosts a session even though a terminal runs it (two processes on one transcript: the owner
-	// asked for it). Fork hosts a copy under a new id and leaves the original alone.
+	// Force hosts a session whose liveness is unknown (it may run in a terminal agentd cannot see). It
+	// never hosts one known to run in a terminal (S8: two processes on one transcript): see Hostable.
+	// Fork hosts a copy under a new id and leaves the original alone.
 	Force bool
 	Fork  bool
 	// Model is passed to a newly started process (agentd extension; empty = the agent's default).
@@ -143,6 +144,19 @@ var (
 	// ErrSessionLive refuses to drive a session that a terminal owns: driving it would fork it.
 	ErrSessionLive = errors.New("Session is running in a terminal and cannot be driven")
 )
+
+// Hostable says whether a session may be started as a hosted process (resumed under its id): an
+// ended or hosted one yes; one live in a terminal never, with or without force (ErrSessionLive); one
+// of unknown liveness only with force.
+func Hostable(s Session, force bool) error {
+	switch {
+	case s.Liveness == Terminal:
+		return ErrSessionLive
+	case s.Liveness == Unknown && !force:
+		return ConflictError("Session may be running in a terminal (liveness unknown): send force to resume it anyway")
+	}
+	return nil
+}
 
 // RequestError is a driving call that cannot apply to the session as it is (nothing pending, a
 // decision that was not offered): 400 with its text.

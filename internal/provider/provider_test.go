@@ -91,3 +91,23 @@ func TestChildEnvDropsTheToken(t *testing.T) {
 		t.Errorf("env %q", env)
 	}
 }
+
+func TestHostable(t *testing.T) {
+	for _, c := range []struct {
+		l     Liveness
+		force bool
+		ok    bool
+	}{
+		{Ended, false, true}, {Hosted, false, true}, {Unknown, true, true},
+		{Unknown, false, false}, {Terminal, false, false}, {Terminal, true, false},
+	} {
+		err := Hostable(Session{Liveness: c.l}, c.force)
+		if (err == nil) != c.ok {
+			t.Errorf("%s force=%v: %v", c.l, c.force, err)
+		}
+		var conflict ConflictError
+		if err != nil && !errors.Is(err, ErrSessionLive) && !errors.As(err, &conflict) {
+			t.Errorf("%s: %v is not a 409 session_live", c.l, err)
+		}
+	}
+}
