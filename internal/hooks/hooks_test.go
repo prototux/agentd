@@ -1,0 +1,357 @@
+package hooks
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"net.prototux/agentd/internal/approval"
+	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/inject"
+)
+
+type sink struct {
+	mu      sync.Mutex
+	msgs    []event.Message
+	touched []string
+}
+
+func (s *sink) Publish(_ string, m ...event.Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.msgs = append(s.msgs, m...)
+}
+func (s *sink) Touch(_ context.Context, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.touched = append(s.touched, id)
+}
+
+const secret = "s3cret"
+
+func receiver(t *testing.T) (*Receiver, *httptest.Server, *sink) {
+	s := &sink{}
+	rc := &Receiver{Secret: secret, Broker: approval.NewBroker(s), Stop: &inject.StopQueue{}, Sink: s,
+		Hosted: func(id string) bool { return id == "hosted" }, Wait: 2 * time.Second}
+	ts := httptest.NewServer(rc)
+	t.Cleanup(ts.Close)
+	return rc, ts, s
+}
+
+func post(t *testing.T, ts *httptest.Server, sec, body string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", ts.URL+Path, strings.NewReader(body))
+	req.Header.Set(Header, sec)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, strings.TrimSpace(string(b))
+}
+
+func TestReceiverSecretAndLoopback(t *testing.T) {
+	_, ts, _ := receiver(t)
+	if code, _ := post(t, ts, "wrong", `{"hook_event_name":"Ping"}`); code != 403 {
+		t.Fatalf("bad secret: %d", code)
+	}
+	if code, body := post(t, ts, secret, `{"hook_event_name":"Ping"}`); code != 200 || body != `{"agentd":true}` {
+		t.Fatalf("ping: %d %s", code, body)
+	}
+	if loopback("192.0.2.10:5000") || !loopback("127.0.0.1:1") || !loopback("[::1]:1") {
+		t.Fatal("loopback check")
+	}
+	empty := httptest.NewServer(&Receiver{})
+	defer empty.Close()
+	if code, _ := post(t, empty, "", `{}`); code != 403 {
+		t.Fatalf("receiver without a secret accepted a call: %d", code)
+	}
+}
+
+func TestReceiverPermissionFromPhone(t *testing.T) {
+	rc, ts, s := receiver(t)
+	type answer struct {
+		code int
+		body string
+	}
+	got := make(chan answer)
+	go func() {
+		c, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"touch v.txt"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"touch v.txt"}],"behavior":"allow","destination":"localSettings"}]}`)
+		got <- answer{c, b}
+	}()
+	for deadline := time.Now().Add(2 * time.Second); !rc.Broker.Pending("term"); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not pending")
+		}
+	}
+	if !rc.Hooked("term") {
+		t.Fatal("session not marked hooked")
+	}
+	if err := rc.Broker.Permission("term", approval.AllowAlways); err != nil {
+		t.Fatal(err)
+	}
+	a := <-got
+	want := `{"hookSpecificOutput":{"decision":{"behavior":"allow","updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"touch v.txt"}],"behavior":"allow","destination":"localSettings"}]},"hookEventName":"PermissionRequest"}}`
+	if a.code != 200 || a.body != want {
+		t.Fatalf("%d %s", a.code, a.body)
+	}
+	if len(s.touched) != 1 || s.msgs[0].Type() != "permission_request" || s.msgs[1].Type() != "permission_result" {
+		t.Fatalf("touched %v, published %v", s.touched, s.msgs)
+	}
+}
+
+func TestReceiverQuestionAndDeny(t *testing.T) {
+	rc, ts, _ := receiver(t)
+	got := make(chan string)
+	go func() {
+		_, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Tea or coffee?","header":"Beverage","options":[{"label":"Tea"},{"label":"Coffee"}],"multiSelect":false}]}}`)
+		got <- b
+	}()
+	for !rc.Broker.Pending("term") {
+		time.Sleep(time.Millisecond)
+	}
+	if err := rc.Broker.Question("term", map[string]string{"": "Tea"}); err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		HookSpecificOutput struct {
+			Decision struct {
+				Behavior     string
+				UpdatedInput struct {
+					Answers   map[string]string
+					Questions []any
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(<-got), &out); err != nil {
+		t.Fatal(err)
+	}
+	d := out.HookSpecificOutput.Decision
+	if d.Behavior != "allow" || d.UpdatedInput.Answers["Tea or coffee?"] != "Tea" || len(d.UpdatedInput.Questions) != 1 {
+		t.Fatalf("%+v", d)
+	}
+
+	go func() {
+		_, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm x"}}`)
+		got <- b
+	}()
+	for !rc.Broker.Pending("term") {
+		time.Sleep(time.Millisecond)
+	}
+	if err := rc.Broker.Permission("term", approval.AllowAlways); err == nil {
+		t.Fatal("allowAlways accepted without suggestions")
+	}
+	rc.Broker.Permission("term", approval.Deny)
+	if b := <-got; b != `{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"Denied from the phone"},"hookEventName":"PermissionRequest"}}` {
+		t.Fatal(b)
+	}
+}
+
+func TestReceiverFailsOpen(t *testing.T) {
+	rc, ts, s := receiver(t)
+	rc.Wait = 30 * time.Millisecond
+	if _, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{}}`); b != `{}` {
+		t.Fatalf("timeout: %s", b)
+	}
+	if last := s.msgs[len(s.msgs)-1]; last.Type() != "notification" {
+		t.Fatalf("no note after the timeout: %v", s.msgs)
+	}
+	if _, b := post(t, ts, secret, `{"session_id":"hosted","hook_event_name":"PermissionRequest","tool_name":"Bash"}`); b != `{}` {
+		t.Fatalf("hosted: %s", b)
+	}
+	if rc.Broker.Pending("hosted") {
+		t.Fatal("hosted session asked twice")
+	}
+	if code, b := post(t, ts, secret, `not json`); code != 200 || b != `{}` {
+		t.Fatalf("bad body: %d %s", code, b)
+	}
+}
+
+func TestReceiverStopQueue(t *testing.T) {
+	rc, ts, _ := receiver(t)
+	if _, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"Stop","stop_hook_active":false}`); b != `{}` {
+		t.Fatal(b)
+	}
+	rc.Stop.Push("term", "run the tests")
+	if _, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"Stop"}`); b != `{"decision":"block","reason":"run the tests"}` {
+		t.Fatal(b)
+	}
+	if _, b := post(t, ts, secret, `{"session_id":"term","hook_event_name":"Stop","stop_hook_active":true}`); b != `{}` {
+		t.Fatal("queue delivered twice:", b)
+	}
+	post(t, ts, secret, `{"session_id":"term","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}`)
+	if rc.Hooked("term") {
+		t.Fatal("ended session still hooked")
+	}
+}
+
+const ownerSettings = `{
+    "model": "opus",
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "~/bin/audit.sh"
+                    }
+                ]
+            }
+        ]
+    },
+    "permissions": {
+        "allow": [
+            "Bash(ls:*)"
+        ]
+    }
+}
+`
+
+func TestInstallUninstall(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	os.WriteFile(path, []byte(ownerSettings), 0o644)
+	now := func() time.Time { return time.Date(2026, 11, 22, 18, 0, 0, 0, time.UTC) }
+	cmd := "'/opt/agentd/agentd' hooks relay --port 3457"
+
+	res, err := Install(InstallOptions{Settings: path, Command: cmd, Wait: time.Minute, Now: now})
+	if err != nil || !res.Changed || res.Backup == "" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if b, _ := os.ReadFile(res.Backup); string(b) != ownerSettings {
+		t.Fatal("backup differs from the original")
+	}
+	data, _ := os.ReadFile(path)
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o644 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	s := string(data)
+	if !strings.HasPrefix(s, "{\n    \"model\": \"opus\",\n    \"hooks\"") || strings.Index(s, `"permissions"`) < strings.Index(s, `"hooks"`) {
+		t.Fatalf("order or indentation lost:\n%s", s)
+	}
+	if !strings.Contains(s, "~/bin/audit.sh") {
+		t.Fatal("owner hook lost")
+	}
+	if !strings.Contains(s, `"command": "'/opt/agentd/agentd' hooks relay --port 3457 --timeout 73"`) || !strings.Contains(s, `"timeout": 75`) {
+		t.Fatalf("PermissionRequest timeout:\n%s", s)
+	}
+	events, err := Installed(path)
+	if err != nil || len(events) != len(Events) {
+		t.Fatalf("installed %v %v", events, err)
+	}
+	var parsed struct {
+		Hooks map[string][]struct {
+			Matcher string
+			Hooks   []hookEntry
+		}
+	}
+	json.Unmarshal(data, &parsed)
+	if pre := parsed.Hooks["PreToolUse"]; len(pre) != 2 || pre[0].Matcher != "Bash" || pre[1].Matcher != "*" {
+		t.Fatalf("PreToolUse groups %+v", pre)
+	}
+	if stop := parsed.Hooks["Stop"]; len(stop) != 1 || stop[0].Matcher != "" || stop[0].Hooks[0].Timeout != 10 {
+		t.Fatalf("Stop %+v", stop)
+	}
+
+	// Again: nothing changes, no new backup.
+	res, err = Install(InstallOptions{Settings: path, Command: cmd, Wait: time.Minute, Now: now})
+	if err != nil || res.Changed || res.Backup != "" || len(res.Events) != len(Events) {
+		t.Fatalf("second install %+v %v", res, err)
+	}
+	// A new port replaces the entries instead of adding more.
+	res, _ = Install(InstallOptions{Settings: path, Command: "'/opt/agentd/agentd' hooks relay --port 3456", Wait: time.Minute, Now: now})
+	data, _ = os.ReadFile(path)
+	if !res.Changed || strings.Count(string(data), "hooks relay") != len(Events) || strings.Contains(string(data), "3457") {
+		t.Fatalf("reinstall:\n%s", data)
+	}
+
+	res, err = Uninstall(path, now)
+	if err != nil || !res.Changed {
+		t.Fatalf("%+v %v", res, err)
+	}
+	data, _ = os.ReadFile(path)
+	if !sameJSON(data, []byte(ownerSettings)) {
+		t.Fatalf("uninstall left:\n%s", data)
+	}
+	if events, _ := Installed(path); len(events) != 0 {
+		t.Fatal(events)
+	}
+	if res, _ := Uninstall(path, now); res.Changed {
+		t.Fatal("second uninstall changed the file")
+	}
+}
+
+func TestInstallNewFileAndBadFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sub", "settings.json")
+	if res, err := Install(InstallOptions{Settings: path, Command: "agentd hooks relay --port 1"}); err != nil || !res.Changed || res.Backup != "" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("new file mode %v", fi.Mode())
+	}
+	res, _ := Uninstall(path, nil)
+	if data, _ := os.ReadFile(path); !res.Changed || strings.TrimSpace(string(data)) != "{}" {
+		t.Fatalf("%s", data)
+	}
+	bad := filepath.Join(dir, "bad.json")
+	os.WriteFile(bad, []byte("{ not json"), 0o644)
+	if _, err := Install(InstallOptions{Settings: bad, Command: "agentd hooks relay"}); err == nil {
+		t.Fatal("broken file overwritten")
+	}
+	if b, _ := os.ReadFile(bad); string(b) != "{ not json" {
+		t.Fatal("broken file changed")
+	}
+	if _, err := Install(InstallOptions{Settings: bad, Command: "curl x"}); err == nil {
+		t.Fatal("foreign command accepted")
+	}
+	if isOurs([]byte(`{"type":"command","command":"/usr/bin/other hooks relay"}`)) {
+		t.Fatal("foreign relay taken as ours")
+	}
+}
+
+func TestSecretAndRelay(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agentd", "hook-secret")
+	if _, err := LoadSecret(path, false); err == nil {
+		t.Fatal("missing secret loaded")
+	}
+	sec, err := LoadSecret(path, true)
+	if err != nil || len(sec) != 64 {
+		t.Fatalf("%q %v", sec, err)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Fatal(fi.Mode())
+	}
+	if again, _ := LoadSecret(path, true); again != sec {
+		t.Fatal("secret changed")
+	}
+
+	rc := &Receiver{Secret: sec}
+	ts := httptest.NewServer(rc)
+	defer ts.Close()
+	var out bytes.Buffer
+	if err := Relay(strings.NewReader(`{"hook_event_name":"Ping"}`), &out, ts.URL+Path, path, time.Second); err != nil || out.String() != `{"agentd":true}` {
+		t.Fatalf("%q %v", out.String(), err)
+	}
+	out.Reset()
+	if err := Relay(strings.NewReader(`{}`), &out, "http://127.0.0.1:1/hooks/claude", path, time.Second); err == nil || out.Len() != 0 {
+		t.Fatal("relay to a dead server printed something or did not report it")
+	}
+	os.Chmod(path, 0o644)
+	if _, err := LoadSecret(path, false); err == nil {
+		t.Fatal("world-readable secret accepted")
+	}
+}
