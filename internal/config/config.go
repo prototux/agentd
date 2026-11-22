@@ -84,6 +84,19 @@ type Settings struct {
 	ClaudeHome      string // empty: ~/.claude
 	PiDir           string // empty: ~/.pi/agent
 	Verbose         bool
+
+	// Driving.
+	ClaudeBin      string        // claude executable for hosted sessions
+	PiBin          string        // pi executable for hosted sessions
+	HostedIdle     time.Duration // a hosted process idle this long is ended (0: never)
+	HookWait       time.Duration // how long a terminal permission request waits for the phone
+	HookSecretFile string        // shared secret of the hook relay
+}
+
+// DefaultHookSecretFile is where the hook relay's secret lives.
+func DefaultHookSecretFile() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "agentd", "hook-secret")
 }
 
 // Expose is the /info extra.expose value for the network mode: agentd has no tunnels, so it is "off"
@@ -116,6 +129,11 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		claude    = fs.String("claude-home", "", "Claude Code directory (default ~/.claude)")
 		pi        = fs.String("pi-dir", "", "pi agent directory (default ~/.pi/agent)")
 		verbose   = fs.Bool("v", false, "log every request")
+		claudeBin = fs.String("claude-bin", "claude", "claude executable for hosted sessions")
+		piBin     = fs.String("pi-bin", "pi", "pi executable for hosted sessions")
+		idle      = fs.Duration("hosted-idle", 30*time.Minute, "end a hosted process after this long idle (0: never)")
+		hookWait  = fs.Duration("hook-wait", 120*time.Second, "how long a terminal permission request waits for the phone")
+		secret    = fs.String("hook-secret", DefaultHookSecretFile(), "hook relay secret file (created if missing)")
 	)
 	fs.IntVar(port, "p", 0, "shorthand for --port")
 	fs.StringVar(iface, "i", "", "shorthand for --interface")
@@ -137,6 +155,10 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		ConfigPath: *cfgPath, AllowCORS: *cors || getenv("EVEN_ALLOW_CORS") == "1",
 		Name: firstNonEmpty(*name, et.Name), DefaultProvider: firstNonEmpty(et.Provider, "claude"),
 		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, Verbose: *verbose,
+		ClaudeBin: *claudeBin, PiBin: *piBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
+	}
+	if s.HostedIdle < 0 || s.HookWait <= 0 {
+		return Settings{}, errors.New("--hosted-idle must be >= 0 and --hook-wait > 0")
 	}
 
 	s.Token = firstNonEmpty(getenv("BRIDGE_TOKEN"), et.Token)

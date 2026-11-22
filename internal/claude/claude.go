@@ -1,12 +1,13 @@
-// Package claude follows Claude Code sessions: transcript discovery under ~/.claude/projects, liveness
-// from the session registry (~/.claude/sessions) with a /proc fallback, and transcript parsing into the
-// message vocabulary. Hosting and driving sessions come later; those methods return
-// provider.ErrNotImplemented (or ErrSessionLive for a session a terminal owns).
+// Package claude follows and drives Claude Code sessions: transcript discovery under
+// ~/.claude/projects, liveness from the session registry (~/.claude/sessions) with a /proc fallback,
+// transcript parsing into the message vocabulary, hosted headless processes (host.go) and delivery into
+// terminal sessions (drive.go).
 package claude
 
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"net.prototux/agentd/internal/approval"
 	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/inject"
 	"net.prototux/agentd/internal/jsonl"
 	"net.prototux/agentd/internal/procscan"
 	"net.prototux/agentd/internal/provider"
@@ -39,17 +42,36 @@ type Options struct {
 	Proc       procscan.Scanner
 	// RegistryTTL caches the session registry (default 500 ms).
 	RegistryTTL time.Duration
+
+	// Driving. Without a Sink nothing is hosted (follow-only, as in tests of the parser).
+	Bin         string        // claude executable ("claude")
+	HostEnv     []string      // extra environment for hosted processes (tests)
+	IdleTimeout time.Duration // end a hosted process idle this long; 0 never
+	DefaultCwd  string        // new sessions without a cwd (even-terminal's config cwd; else home)
+	Sink        provider.Sink
+	Broker      *approval.Broker
+	Hooks       interface{ Hooked(id string) bool } // the hook receiver
+	Stop        *inject.StopQueue
+	Tmux        *inject.Tmux
+	Log         *slog.Logger
 }
 
 type Adapter struct {
 	opts Options
 	reg  *registry
 
-	mu     sync.Mutex
-	metas  map[string]meta // by transcript path
-	paths  map[string]string
-	procAt time.Time
-	procs  []procscan.Proc
+	mu        sync.Mutex
+	metas     map[string]meta // by transcript path
+	paths     map[string]string
+	procAt    time.Time
+	procs     []procscan.Proc
+	followers map[string]*follower
+
+	startMu sync.Mutex // one session start at a time (two prompts must not start two processes)
+	hmu     sync.Mutex
+	hosts   map[string]*hosted // by session id
+	// wasHosted: sessions hosted in this run; the hub has their content from the process output.
+	wasHosted map[string]bool
 }
 
 func New(opts Options) *Adapter {
@@ -66,12 +88,28 @@ func New(opts Options) *Adapter {
 	if opts.RegistryTTL <= 0 {
 		opts.RegistryTTL = 500 * time.Millisecond
 	}
-	return &Adapter{
-		opts:  opts,
-		reg:   &registry{dir: filepath.Join(opts.Home, "sessions"), proc: opts.Proc, ttl: opts.RegistryTTL},
-		metas: map[string]meta{},
-		paths: map[string]string{},
+	if opts.Bin == "" {
+		opts.Bin = "claude"
 	}
+	if opts.DefaultCwd == "" {
+		opts.DefaultCwd = home
+	}
+	return &Adapter{
+		opts:      opts,
+		reg:       &registry{dir: filepath.Join(opts.Home, "sessions"), proc: opts.Proc, ttl: opts.RegistryTTL},
+		metas:     map[string]meta{},
+		paths:     map[string]string{},
+		followers: map[string]*follower{},
+		hosts:     map[string]*hosted{},
+		wasHosted: map[string]bool{},
+	}
+}
+
+func (a *Adapter) log() *slog.Logger {
+	if a.opts.Log != nil {
+		return a.opts.Log
+	}
+	return slog.Default()
 }
 
 func (a *Adapter) Name() string { return Name }
@@ -197,16 +235,26 @@ func (a *Adapter) meta(f file) meta {
 // live fills liveness, status, drive and pid for a session.
 func (a *Adapter) live(s *provider.Session, f *file, byCwd map[string]procscan.Proc) {
 	s.Drive = provider.Drive{Prompt: provider.DriveNone}
-	if e, ok := a.reg.get(s.ID); ok {
-		s.Liveness, s.Status, s.PID = provider.Terminal, e.State(), e.PID
+	if h, ok := a.hostedSession(s.ID); ok {
+		s.Liveness, s.Status, s.PID = provider.Hosted, h.status(), h.pid()
+		s.Drive = provider.Drive{Prompt: provider.DriveHosted, CanApprove: true, CanAnswer: true, CanAbort: true}
 		return
 	}
-	s.Liveness, s.Status = provider.Ended, event.SessionIdle
-	if p, ok := byCwd[s.ID]; ok {
-		s.Liveness, s.PID = provider.Terminal, p.PID
-		if f != nil && time.Since(f.mod) < recentWrite {
-			s.Status = event.SessionBusy
+	var reg *RegEntry
+	if e, ok := a.reg.get(s.ID); ok {
+		s.Liveness, s.Status, s.PID = provider.Terminal, e.State(), e.PID
+		reg = &e
+	} else {
+		s.Liveness, s.Status = provider.Ended, event.SessionIdle
+		if p, ok := byCwd[s.ID]; ok {
+			s.Liveness, s.PID = provider.Terminal, p.PID
+			if f != nil && time.Since(f.mod) < recentWrite {
+				s.Status = event.SessionBusy
+			}
 		}
+	}
+	if s.Liveness == provider.Terminal {
+		s.Drive = a.terminalDrive(*s, reg)
 	}
 }
 
@@ -279,6 +327,19 @@ func (a *Adapter) Discover(_ context.Context, opts provider.ListOptions) ([]prov
 		seen[s.ID] = true
 		out = append(out, s)
 	}
+	// Hosted sessions whose transcript does not exist yet.
+	for _, id := range a.hostedIDs() {
+		if seen[id] {
+			continue
+		}
+		if _, ok := a.path(id); ok {
+			continue
+		}
+		if s, ok := a.hostedOnly(id); ok && (opts.Cwd == "" || filepath.Clean(s.Cwd) == filepath.Clean(opts.Cwd)) {
+			seen[id] = true
+			out = append(out, s)
+		}
+	}
 	// Live sessions without a transcript yet (started, nothing typed).
 	for id, e := range entries {
 		if seen[id] || (opts.Cwd != "" && filepath.Clean(e.Cwd) != filepath.Clean(opts.Cwd)) {
@@ -331,6 +392,9 @@ func (a *Adapter) path(id string) (string, bool) {
 func (a *Adapter) Lookup(_ context.Context, id string) (provider.Session, bool, error) {
 	p, ok := a.path(id)
 	if !ok {
+		if s, ok := a.hostedOnly(id); ok {
+			return s, true, nil
+		}
 		e, live := a.reg.get(id)
 		if !live {
 			return provider.Session{}, false, nil
@@ -451,32 +515,14 @@ func (a *Adapter) Info(_ context.Context) provider.Info {
 }
 
 func (a *Adapter) Follow(_ context.Context, id string) (provider.Follower, error) {
-	return newFollower(a, id), nil
-}
-
-// refuse is the answer to every driving call for now: a terminal session must never be driven by a
-// second process (that would fork it), everything else waits for hosting.
-func (a *Adapter) refuse(ctx context.Context, id string) error {
-	if id != "" {
-		if s, ok, _ := a.Lookup(ctx, id); ok && s.Liveness == provider.Terminal {
-			return provider.ErrSessionLive
-		}
-	}
-	return provider.ErrNotImplemented
-}
-
-func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (string, error) {
-	return "", a.refuse(ctx, req.SessionID)
-}
-
-func (a *Adapter) Interrupt(context.Context, string) error { return provider.ErrNotImplemented }
-
-func (a *Adapter) Permission(context.Context, string, string) error {
-	return provider.ErrNotImplemented
-}
-
-func (a *Adapter) Question(context.Context, string, map[string]string) error {
-	return provider.ErrNotImplemented
+	f := newFollower(a, id)
+	a.mu.Lock()
+	a.followers[id] = f
+	a.mu.Unlock()
+	a.hmu.Lock()
+	f.skipBacklog = a.wasHosted[id]
+	a.hmu.Unlock()
+	return f, nil
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }

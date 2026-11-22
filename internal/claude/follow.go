@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync"
 	"time"
 
 	"net.prototux/agentd/internal/event"
@@ -22,13 +23,19 @@ const (
 // follower tails one transcript. The transcript gives the content; the registry gives the live state,
 // which closes turns that the transcript does not close (-p sessions have no turn_duration record) and
 // reports busy periods that write no prompt (a compaction, a peer message not yet flushed).
+//
+// While agentd hosts the session, its process output is the source (richer: token deltas, permission
+// requests) and the follower only keeps its place in the transcript, so nothing shows twice.
 type follower struct {
+	mu     sync.Mutex // Poll (the hub) and drain (a hosted process ending) run on different goroutines
 	a      *Adapter
 	id     string
 	tail   *jsonl.Tailer
 	parser *Parser
 
 	backlogDone bool
+	// skipBacklog: the session was hosted earlier in this run, so the hub already has its content.
+	skipBacklog bool
 	liveBusy    bool // a busy status was published from the registry, not from a prompt
 	idleCount   int
 	busyCount   int
@@ -41,6 +48,14 @@ func newFollower(a *Adapter, id string) *follower {
 }
 
 func (f *follower) Poll(_ context.Context) ([]event.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.a.IsHosted(f.id) || f.skipBacklog {
+		f.skipBacklog = false
+		f.skip()
+		f.backlogDone = true
+		return nil, nil
+	}
 	var msgs []event.Message
 	if f.tail == nil {
 		if p, ok := f.a.path(f.id); ok {
@@ -101,6 +116,33 @@ func (f *follower) Poll(_ context.Context) ([]event.Message, error) {
 		}
 	}
 	return msgs, nil
+}
+
+// skip reads what the transcript gained and feeds it to the parser without publishing it.
+func (f *follower) skip() {
+	if f.tail == nil {
+		if p, ok := f.a.path(f.id); ok {
+			f.tail = &jsonl.Tailer{Path: p}
+		}
+	}
+	if f.tail == nil {
+		return
+	}
+	lines, _, _ := f.tail.Next()
+	for _, l := range lines {
+		f.parser.Feed(l)
+	}
+}
+
+// drain catches up with what a hosted process wrote, then starts from a clean turn state: the host
+// already published all of it.
+func (f *follower) drain() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.skip()
+	f.parser.closeTurn()
+	f.liveBusy, f.idleCount, f.busyCount = false, 0, 0
+	f.backlogDone = true
 }
 
 func later(a, b time.Time) time.Time {

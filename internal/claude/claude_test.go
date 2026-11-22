@@ -269,8 +269,8 @@ func TestLookupHistoryInfoAndRefusal(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: tuiID}); err != provider.ErrSessionLive {
 		t.Fatalf("prompt to a terminal session: %v", err)
 	}
-	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: headlessID}); err != provider.ErrNotImplemented {
-		t.Fatalf("prompt to an ended session: %v", err)
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: headlessID}); err != errNoHosting {
+		t.Fatalf("prompt to an ended session without a sink: %v", err)
 	}
 	info := a.Info(ctx)
 	if info.Email != "user@example.org" || info.SubscriptionType != "max" || info.Version != "2.1.280" || info.Model == "" {

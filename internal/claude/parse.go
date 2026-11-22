@@ -101,6 +101,9 @@ var (
 // next prompt closes it.
 type Parser struct {
 	SessionID string
+	// StreamText leaves assistant text to the caller: a hosted process streams it token by token, and
+	// its assistant records only repeat it.
+	StreamText bool
 
 	inTurn    bool
 	turnStart time.Time
@@ -185,6 +188,19 @@ func (p *Parser) startTurn(r *record) []event.Message {
 	p.lastText, p.textOpen = "", false
 	clear(p.usage)
 	return []event.Message{event.Status{State: event.StateBusy, SessionID: p.SessionID, Provider: Name}}
+}
+
+// beginTurn opens a turn that the caller announces itself (a hosted prompt).
+func (p *Parser) beginTurn() {
+	p.inTurn, p.turnStart = true, time.Now()
+	p.lastText, p.textOpen = "", false
+	clear(p.usage)
+}
+
+// closeTurn ends the turn without messages (the hosted result says it all).
+func (p *Parser) closeTurn() {
+	p.inTurn, p.textOpen = false, false
+	clear(p.usage)
 }
 
 func (p *Parser) ensureTurn(r *record) []event.Message {
@@ -333,7 +349,9 @@ func (p *Parser) assistant(r *record) []event.Message {
 				text = "\n\n" + text
 			}
 			p.textOpen, p.lastText = true, b.Text
-			msgs = append(msgs, event.TextDelta{Text: text})
+			if !p.StreamText {
+				msgs = append(msgs, event.TextDelta{Text: text})
+			}
 		case "tool_use":
 			p.textOpen = false
 			input := map[string]any{}
