@@ -1,0 +1,153 @@
+package pi
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"net.prototux/agentd/internal/approval"
+	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/hub"
+	"net.prototux/agentd/internal/provider"
+	"net.prototux/agentd/internal/testutil/fakepi"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AGENTD_FAKE") == "pi" {
+		fakepi.Main()
+	}
+	os.Exit(m.Run())
+}
+
+func hostedPiAdapter(t *testing.T) (*Adapter, *hub.Hub, string) {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, "pi-agent")
+	var a *Adapter
+	h := hub.New(func(ctx context.Context, id string) (provider.Follower, bool, error) {
+		if _, ok, _ := a.Lookup(ctx, id); !ok {
+			return nil, false, nil
+		}
+		f, err := a.Follow(ctx, id)
+		return f, err == nil, err
+	}, hub.Options{PollInterval: 10 * time.Millisecond, Retry: time.Millisecond})
+	a = New(Options{Dir: dir, Bin: os.Args[0], HostEnv: []string{"AGENTD_FAKE=pi", "PI_CODING_AGENT_DIR=" + dir},
+		Sink: h, Broker: approval.NewBroker(h), ProcTTL: time.Nanosecond})
+	t.Cleanup(func() { a.Close(2 * time.Second); h.Close() })
+	return a, h, root
+}
+
+func untilN(t *testing.T, h *hub.Hub, id string, ok func(event.Message) bool, n int) []event.Message {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		var msgs []event.Message
+		seen := 0
+		for _, e := range h.After(id, 0) {
+			msgs = append(msgs, e.Msg)
+			if ok(e.Msg) {
+				if seen++; seen == n {
+					return msgs
+				}
+			}
+		}
+	}
+	t.Fatalf("message never came: %s", typesOf(h, id))
+	return nil
+}
+
+func typesOf(h *hub.Hub, id string) string {
+	var msgs []event.Message
+	for _, e := range h.After(id, 0) {
+		msgs = append(msgs, e.Msg)
+	}
+	return types(msgs)
+}
+
+func isResult(m event.Message) bool { _, ok := m.(event.Result); return ok }
+
+func lastResult(msgs []event.Message) event.Result { return msgs[len(msgs)-1].(event.Result) }
+
+func TestHostedPi(t *testing.T) {
+	a, h, root := hostedPiAdapter(t)
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "say hi", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := untilN(t, h, id, isResult, 1)
+	if got := types(msgs); got != "user_prompt status:busy status:text_start text_delta status:text_end result" {
+		t.Fatalf("sequence %s", got)
+	}
+	if r := lastResult(msgs); !r.Success || r.Text != "echo: say hi" || *r.InputTokens != 10 || *r.CostUsd != 0.002 {
+		t.Fatalf("%+v", r)
+	}
+	if s, ok, _ := a.Lookup(ctx, id); !ok || s.Liveness != provider.Hosted || s.Drive.Prompt != provider.DriveHosted {
+		t.Fatalf("%+v", s)
+	}
+
+	// A confirm dialog is a permission; select is a question.
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "confirm", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	msgs = untilN(t, h, id, func(m event.Message) bool { _, ok := m.(event.PermissionRequest); return ok }, 1)
+	if pr := msgs[len(msgs)-1].(event.PermissionRequest); pr.ToolName != "Allow bash?" || pr.Description != "echo hi" {
+		t.Fatalf("%+v", pr)
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "pick one", SessionID: id}); err != nil { // queued
+		t.Fatal(err)
+	}
+	if err := a.Permission(ctx, id, "allow"); err != nil {
+		t.Fatal(err)
+	}
+	if r := lastResult(untilN(t, h, id, isResult, 2)); r.Text != "confirmed: true" {
+		t.Fatalf("%+v", r)
+	}
+	untilN(t, h, id, func(m event.Message) bool { _, ok := m.(event.UserQuestion); return ok }, 1)
+	if err := a.Question(ctx, id, map[string]string{"": "blue"}); err != nil {
+		t.Fatal(err)
+	}
+	if r := lastResult(untilN(t, h, id, isResult, 3)); r.Text != "picked: blue" {
+		t.Fatalf("%+v", r)
+	}
+
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "sleep", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	untilN(t, h, id, func(m event.Message) bool { _, ok := m.(event.ToolStart); return ok }, 1)
+	if err := a.Interrupt(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	msgs = untilN(t, h, id, isResult, 4)
+	if r := lastResult(msgs); r.Success || r.Text != "Interrupted by user" {
+		t.Fatalf("%+v", r)
+	}
+	if te := msgs[len(msgs)-2].(event.ToolEnd); te.Summary != "sleep 20" || te.Detail.Output != "Command aborted" {
+		t.Fatalf("%+v", te)
+	}
+
+	// After the process ends the session resumes from its file, without replaying it.
+	a.Close(2 * time.Second)
+	for deadline := time.Now().Add(5 * time.Second); a.IsHosted(id); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("still hosted")
+		}
+	}
+	if s, ok, _ := a.Lookup(ctx, id); !ok || s.Liveness != provider.Ended {
+		t.Fatalf("ended: %+v %v", s, ok)
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "back", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	msgs = untilN(t, h, id, isResult, 5)
+	prompts := 0
+	for _, m := range msgs {
+		if _, ok := m.(event.UserPrompt); ok {
+			prompts++
+		}
+	}
+	if r := lastResult(msgs); r.Text != "echo: back" || prompts != 5 {
+		t.Fatalf("result %+v, %d prompts: %s", r, prompts, types(msgs))
+	}
+}

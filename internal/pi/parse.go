@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"net.prototux/agentd/internal/event"
 	"net.prototux/agentd/internal/jsonl"
@@ -140,15 +141,37 @@ func (p *Parser) status(state string) event.Status {
 	return event.Status{State: state, SessionID: p.SessionID, Provider: Name}
 }
 
-// follower tails a pi session file. A turn still open when the process is gone is closed.
+// follower tails a pi session file. A turn still open when the process is gone is closed. While agentd
+// hosts the session the process output is the source and the follower only keeps its place.
 type follower struct {
-	a      *Adapter
-	id     string
-	tail   *jsonl.Tailer
-	parser *Parser
+	mu          sync.Mutex
+	a           *Adapter
+	id          string
+	tail        *jsonl.Tailer
+	parser      *Parser
+	skipBacklog bool // hosted earlier in this run: the hub has the content
+}
+
+func (f *follower) ensureTail() bool {
+	if f.tail == nil {
+		if file, ok := f.a.find(f.id); ok {
+			f.tail = &jsonl.Tailer{Path: file.path}
+		}
+	}
+	return f.tail != nil
 }
 
 func (f *follower) Poll(_ context.Context) ([]event.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.a.IsHosted(f.id) || f.skipBacklog {
+		f.skipBacklog = false
+		f.skip()
+		return nil, nil
+	}
+	if !f.ensureTail() {
+		return nil, nil
+	}
 	lines, reset, err := f.tail.Next()
 	if reset {
 		f.parser = NewParser(f.id)
@@ -163,4 +186,23 @@ func (f *follower) Poll(_ context.Context) ([]event.Message, error) {
 		}
 	}
 	return msgs, err
+}
+
+// skip feeds new lines to the parser without publishing them.
+func (f *follower) skip() {
+	if !f.ensureTail() {
+		return
+	}
+	lines, _, _ := f.tail.Next()
+	for _, l := range lines {
+		f.parser.Feed(l)
+	}
+}
+
+// drain catches up after a hosted process ended and resets the turn state.
+func (f *follower) drain() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.skip()
+	f.parser = NewParser(f.id)
 }

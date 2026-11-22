@@ -1,11 +1,12 @@
 // Package pi follows pi coding-agent sessions (~/.pi/agent/sessions/--<cwd>--/<ts>_<id>.jsonl, format
 // per pi's docs/session-format.md, version 3): discovery, liveness from /proc, and parsing into the
-// message vocabulary. Hosting (pi --mode rpc) comes later.
+// message vocabulary; hosted sessions run as "pi --mode rpc" (host.go).
 package pi
 
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"net.prototux/agentd/internal/approval"
 	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/inject"
 	"net.prototux/agentd/internal/jsonl"
 	"net.prototux/agentd/internal/procscan"
 	"net.prototux/agentd/internal/provider"
@@ -33,16 +36,32 @@ type Options struct {
 	Proc procscan.Scanner
 	// ProcTTL caches the process scan (default 1 s).
 	ProcTTL time.Duration
+
+	// Driving. Without a Sink nothing is hosted.
+	Bin         string // "pi"
+	HostEnv     []string
+	IdleTimeout time.Duration
+	DefaultCwd  string
+	Sink        provider.Sink
+	Broker      *approval.Broker
+	Tmux        *inject.Tmux
+	Log         *slog.Logger
 }
 
 type Adapter struct {
 	opts Options
 
-	mu      sync.Mutex
-	metas   map[string]meta
-	procAt  time.Time
-	procs   []procscan.Proc
-	version string
+	mu        sync.Mutex
+	metas     map[string]meta
+	procAt    time.Time
+	procs     []procscan.Proc
+	version   string
+	followers map[string]*follower
+
+	startMu   sync.Mutex
+	hmu       sync.Mutex
+	hosts     map[string]*hostedPi
+	wasHosted map[string]bool
 }
 
 func New(opts Options) *Adapter {
@@ -60,7 +79,14 @@ func New(opts Options) *Adapter {
 	if opts.ProcTTL <= 0 {
 		opts.ProcTTL = time.Second
 	}
-	return &Adapter{opts: opts, metas: map[string]meta{}}
+	if opts.Bin == "" {
+		opts.Bin = "pi"
+	}
+	if opts.DefaultCwd == "" {
+		opts.DefaultCwd, _ = os.UserHomeDir()
+	}
+	return &Adapter{opts: opts, metas: map[string]meta{}, followers: map[string]*follower{},
+		hosts: map[string]*hostedPi{}, wasHosted: map[string]bool{}}
 }
 
 func (a *Adapter) Name() string { return Name }
@@ -272,8 +298,16 @@ func (a *Adapter) session(f file, m meta, live map[string]procscan.Proc) provide
 		ID: m.id, Provider: Name, Title: m.title, Cwd: m.cwd, Updated: f.mod, Path: f.path,
 		Status: event.SessionIdle, Liveness: provider.Ended, Drive: provider.Drive{Prompt: provider.DriveNone},
 	}
+	if h, ok := a.hostedSession(m.id); ok {
+		s.Liveness, s.Status, s.PID = provider.Hosted, h.state(), h.cmd.Process.Pid
+		s.Drive = provider.Drive{Prompt: provider.DriveHosted, CanApprove: true, CanAnswer: true, CanAbort: true}
+		return s
+	}
 	if p, ok := live[m.id]; ok {
 		s.Liveness, s.PID = provider.Terminal, p.PID
+		if _, ok := a.pane(s); ok {
+			s.Drive = provider.Drive{Prompt: provider.DriveTmux, CanAbort: true}
+		}
 		// pi writes a message when it completes: a trailing prompt, tool result or tool call means a
 		// turn is running.
 		if m.lastRole == "user" || m.lastRole == "toolResult" || (m.lastRole == "assistant" && m.lastStop == "toolUse") {
@@ -297,6 +331,15 @@ func (a *Adapter) Discover(_ context.Context, opts provider.ListOptions) ([]prov
 		}
 		out = append(out, a.session(f, m, live))
 	}
+	for _, id := range a.hostedIDs() {
+		if _, ok := a.find(id); ok {
+			continue
+		}
+		if s, ok := a.hostedOnly(id); ok && (opts.Cwd == "" || filepath.Clean(s.Cwd) == filepath.Clean(opts.Cwd)) {
+			out = append(out, s)
+		}
+	}
+	slices.SortStableFunc(out, func(x, y provider.Session) int { return y.Updated.Compare(x.Updated) })
 	return out, nil
 }
 
@@ -316,7 +359,8 @@ func (a *Adapter) find(id string) (file, bool) {
 func (a *Adapter) Lookup(_ context.Context, id string) (provider.Session, bool, error) {
 	f, ok := a.find(id)
 	if !ok {
-		return provider.Session{}, false, nil
+		s, ok := a.hostedOnly(id)
+		return s, ok, nil
 	}
 	return a.session(f, a.meta(f), a.liveByID(a.files())), true, nil
 }
@@ -413,28 +457,34 @@ func (a *Adapter) piVersion() string {
 }
 
 func (a *Adapter) Follow(_ context.Context, id string) (provider.Follower, error) {
-	f, ok := a.find(id)
-	if !ok {
+	if _, ok := a.find(id); !ok && !a.IsHosted(id) {
 		return nil, provider.ErrNotFound
 	}
-	return &follower{a: a, id: id, tail: &jsonl.Tailer{Path: f.path}, parser: NewParser(id)}, nil
+	f := &follower{a: a, id: id, parser: NewParser(id)}
+	a.hmu.Lock()
+	f.skipBacklog = a.wasHosted[id]
+	a.hmu.Unlock()
+	a.mu.Lock()
+	a.followers[id] = f
+	a.mu.Unlock()
+	return f, nil
 }
 
-func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (string, error) {
-	if req.SessionID != "" {
-		if s, ok, _ := a.Lookup(ctx, req.SessionID); ok && s.Liveness == provider.Terminal {
-			return "", provider.ErrSessionLive
-		}
+// hostedOnly describes a hosted session whose file does not exist yet.
+func (a *Adapter) hostedOnly(id string) (provider.Session, bool) {
+	h, ok := a.hostedSession(id)
+	if !ok {
+		return provider.Session{}, false
 	}
-	return "", provider.ErrNotImplemented
+	return provider.Session{ID: id, Provider: Name, Cwd: h.cwd, Updated: h.started, Status: h.state(), Liveness: provider.Hosted,
+		PID: h.cmd.Process.Pid, Drive: provider.Drive{Prompt: provider.DriveHosted, CanApprove: true, CanAnswer: true, CanAbort: true}}, true
 }
 
-func (a *Adapter) Interrupt(context.Context, string) error { return provider.ErrNotImplemented }
-func (a *Adapter) Permission(context.Context, string, string) error {
-	return provider.ErrNotImplemented
-}
-func (a *Adapter) Question(context.Context, string, map[string]string) error {
-	return provider.ErrNotImplemented
+func (a *Adapter) pane(s provider.Session) (inject.Pane, bool) {
+	if a.opts.Tmux == nil || s.PID <= 0 {
+		return inject.Pane{}, false
+	}
+	return a.opts.Tmux.PaneFor(s.PID)
 }
 
 func firstNonEmpty(s ...string) string {
