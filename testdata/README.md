@@ -1,7 +1,8 @@
 # agentd test fixtures
 
 Captured in the protocol spike of 2026-11-22 (Claude Code 2.1.280 with haiku, pi 1.5.0); see
-`docs/server-protocols.md`. All files are the spike's own sessions in a throwaway directory, never the owner's.
+`docs/server-protocols.md`. All files are the spike's own sessions in a throwaway directory, never the owner's, except
+`claude/agents/`, whose structure comes from an owner session with all content replaced (see its row).
 Anonymised: paths → `/work/spike/ws`, home → `/home/user`, user → `user`, thinking signatures → `<signature>`,
 inbox tokens → `<token>`, LAN address → `192.0.2.10`; heavy attachments (system prompt, CLAUDE.md, skill and
 tool listings) are replaced by `{"type":…,"_omitted":"anonymised fixture"}`. Driver logs (`stream-json/*`,
@@ -22,6 +23,7 @@ agent's stdin, `out` = read from its stdout.
 | `claude/hooks/*.jsonl` | hook receiver log: request headers, body, the answer given |
 | `claude/inbox/peer-send-capture.jsonl` | bytes a real `SendMessage` wrote to a session's inbox socket |
 | `claude/registry/*` | session registry record and key file (reconstructed from observed fields) |
+| `claude/agents/session/` | S11: a session directory with an Agent tool subagent, a finished workflow run (journal, summary file, script) and a running one (no summary yet, one agent still in a tool call). Cut from the owner's real session of 2026-11-22 by a script: record structure, ids, stop reasons and token usage kept; every text, prompt, tool input and output replaced |
 | `pi/rpc-fake-model.jsonl` | pi RPC with an approval extension and a scripted model: tool call, confirm, abort |
 | `pi/rpc-connection-error.jsonl` | pi RPC when the provider is unreachable (auto-retry, settle) |
 | `pi/session.jsonl` | the pi session file of the fake-model run |
