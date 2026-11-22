@@ -176,6 +176,10 @@ func (s *Server) state(sess provider.Session) string {
 
 func (s *Server) prompt(w http.ResponseWriter, r *http.Request) {
 	b := body(r)
+	if namesAgent(r) {
+		writeError(w, http.StatusBadRequest, errReadOnlyAgent)
+		return
+	}
 	text := b.str("text")
 	if text == "" {
 		writeError(w, http.StatusBadRequest, "Missing 'text' field")
@@ -249,6 +253,10 @@ func (s *Server) questionResponse(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interrupt(w http.ResponseWriter, r *http.Request) {
+	if namesAgent(r) {
+		writeError(w, http.StatusBadRequest, errReadOnlyAgent)
+		return
+	}
 	a, id, ok := s.sessionPost(w, r)
 	if !ok {
 		return
@@ -295,13 +303,27 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
 	state := event.SessionIdle
 	var prov any // null for a session no provider knows, as even-terminal
+	agentID := q.Get("agentId")
+	key := id
+	if agentID != "" { // one agent's transcript (S11): the session must exist, and the agent
+		var ok bool
+		if key, ok = s.streamID(w, r, q.Get("provider"), id, agentID); !ok {
+			return
+		}
+	}
 	if _, sess, err := s.Registry.Find(r.Context(), q.Get("provider"), id); err == nil {
-		s.Hub.Touch(r.Context(), id)
+		s.Hub.Touch(r.Context(), key)
 		state, prov = s.state(sess), sess.Provider
+		if agentID != "" {
+			state = event.SessionIdle
+			if st, ok := s.Hub.State(key); ok {
+				state = st
+			}
+		}
 	}
 	var b bytes.Buffer
 	b.WriteString(`{"messages":[`)
-	for i, e := range s.Hub.After(id, after) {
+	for i, e := range s.Hub.After(key, after) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
@@ -309,7 +331,11 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		b.Write(data)
 	}
 	b.WriteString(`],`)
-	tail, _ := json.Marshal(map[string]any{"state": state, "sessionId": id, "provider": prov})
+	resp := map[string]any{"state": state, "sessionId": id, "provider": prov}
+	if agentID != "" {
+		resp["agentId"] = agentID
+	}
+	tail, _ := json.Marshal(resp)
 	b.Write(tail[1:])
 	writeRaw(w, http.StatusOK, b.Bytes())
 }

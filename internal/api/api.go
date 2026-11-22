@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/debug/thread/{id}", s.debugThread)
 	mux.HandleFunc("GET /api/debug/status/{id}", s.debugStatus)
 	mux.HandleFunc("GET /api/sessions/{id}/history", s.history)
+	mux.HandleFunc("GET /api/sessions/{id}/agents", s.agents)
 	mux.HandleFunc("GET /api/metrics", s.metrics)
 	mux.HandleFunc("POST /api/codex/ensure-app-server", s.codexAppServer)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "Not found") })

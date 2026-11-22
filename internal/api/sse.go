@@ -29,14 +29,27 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeProviderError(w, provider.ErrNotFound)
 		return
 	}
+	agentID := q.Get("agentId")
+	key, ok := s.streamID(w, r, q.Get("provider"), id, agentID)
+	if !ok {
+		return
+	}
 	rc := http.NewResponseController(w)
 	// A stream lives as long as the client keeps it, but each write must finish in time: a client that
 	// stops reading would otherwise hold this goroutine until TCP gives up.
 	deadline := func() { _ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) }
 	deadline()
 
-	sub, backlog := s.Hub.Subscribe(r.Context(), id)
+	sub, backlog := s.Hub.Subscribe(r.Context(), key)
 	defer sub.Close()
+	// agents=1 (S11) adds the session's agent_update and workflow_update, which other clients never see.
+	var agentC <-chan []byte
+	var agentState [][]byte
+	if a := q.Get("agents"); agentID == "" && (a == "1" || a == "true") {
+		asub, state := s.Hub.SubscribeAgents(r.Context(), id)
+		defer asub.Close()
+		agentC, agentState = asub.C(), state
+	}
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -59,6 +72,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			writeEvent(bw, e.ID, e.JSON)
 		}
 	}
+	for _, data := range agentState { // the current state, whether or not the client asked for replay
+		writeAgentEvent(bw, data)
+	}
 	if !flush() {
 		return
 	}
@@ -72,6 +88,12 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		case <-beat.C:
 			deadline()
 			bw.WriteString(":heartbeat\n\n")
+		case data, ok := <-agentC:
+			deadline()
+			if !ok {
+				return // fell too far behind: the client reconnects and gets the state again
+			}
+			writeAgentEvent(bw, data)
 		case e, ok := <-sub.C():
 			deadline() // bw may flush on its own when full
 			if !ok {

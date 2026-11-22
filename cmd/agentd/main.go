@@ -90,7 +90,30 @@ type stack struct {
 // build wires the hub, the approval broker, the adapters and the hook receiver.
 func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	var reg *provider.Registry
+	// agentsOf finds the session's adapter, when it has subagents.
+	agentsOf := func(ctx context.Context, id string) (provider.AgentAdapter, bool, error) {
+		a, _, err := reg.Find(ctx, "", id)
+		if errors.Is(err, provider.ErrNotFound) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		aa, ok := a.(provider.AgentAdapter)
+		return aa, ok, nil
+	}
 	h := hub.New(func(ctx context.Context, id string) (provider.Follower, bool, error) {
+		if sid, agentID, ok := hub.SplitAgentKey(id); ok { // one subagent's transcript (S11)
+			aa, ok, err := agentsOf(ctx, sid)
+			if !ok || err != nil {
+				return nil, false, err
+			}
+			f, err := aa.FollowAgent(ctx, sid, agentID)
+			if errors.Is(err, provider.ErrAgentNotFound) {
+				return nil, false, nil
+			}
+			return f, err == nil, err
+		}
 		a, _, err := reg.Find(ctx, "", id)
 		if errors.Is(err, provider.ErrNotFound) {
 			return nil, false, nil
@@ -100,7 +123,14 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 		}
 		f, err := a.Follow(ctx, id)
 		return f, err == nil, err
-	}, hub.Options{Log: log})
+	}, hub.Options{Log: log, Agents: func(ctx context.Context, id string) (provider.AgentTracker, bool, error) {
+		aa, ok, err := agentsOf(ctx, id)
+		if !ok || err != nil {
+			return nil, false, err
+		}
+		t, err := aa.TrackAgents(ctx, id)
+		return t, err == nil, err
+	}})
 
 	secret, err := hooks.LoadSecret(s.HookSecretFile, true)
 	if err != nil {
@@ -118,7 +148,7 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	pa := pi.New(pi.Options{
 		Dir: s.PiDir, Bin: s.PiBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
 		Extension: s.PiExtension,
-		Sink: h, Broker: broker, Tmux: tmux, Log: log,
+		Sink:      h, Broker: broker, Tmux: tmux, Log: log,
 	})
 	if s.PiExtension != "" {
 		// Written again before each hosted pi starts, which refuses to start without it; this only
@@ -128,6 +158,7 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 		}
 	}
 	receiver.Hosted = ca.IsHosted
+	receiver.AgentLabel = ca.AgentLabel
 	reg = provider.NewRegistry()
 	reg.Register(ca, "claude-sync")
 	reg.Register(pa)
