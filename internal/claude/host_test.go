@@ -167,7 +167,7 @@ func TestHostedPermissionQuestionInterrupt(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "ask me", SessionID: id}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Permission(ctx, id, "deny"); err != nil {
+	if err := a.Permission(ctx, id, "", "deny"); err != nil {
 		t.Fatal(err)
 	}
 	msgs = until(t, h, id, isResult)
@@ -179,14 +179,14 @@ func TestHostedPermissionQuestionInterrupt(t *testing.T) {
 	if len(q.Questions) != 1 || q.Questions[0].Question != "Tea or coffee?" || q.ToolUseID == "" {
 		t.Fatalf("%+v", q)
 	}
-	if err := a.Question(ctx, id, map[string]string{"Beverage": "Coffee"}); err != nil {
+	if err := a.Question(ctx, id, "", map[string]string{"Beverage": "Coffee"}); err != nil {
 		t.Fatal(err)
 	}
 	msgs = untilN(t, h, id, isResult, 2)
 	if r := msgs[len(msgs)-1].(event.Result); r.Text != "answer: Coffee" {
 		t.Fatalf("%+v", r)
 	}
-	if err := a.Permission(ctx, id, "allow"); err == nil {
+	if err := a.Permission(ctx, id, "", "allow"); err == nil {
 		t.Fatal("answer accepted with nothing pending")
 	}
 

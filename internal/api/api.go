@@ -256,11 +256,14 @@ func writeProviderError(w http.ResponseWriter, err error) {
 	var unknown provider.UnknownError
 	var badRequest provider.RequestError
 	var conflict provider.ConflictError
+	var stale provider.StaleError
 	switch {
 	case errors.As(err, &badRequest):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.As(err, &conflict):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "session_live"})
+	case errors.As(err, &stale):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "request_not_pending"})
 	case errors.Is(err, provider.ErrNotFound):
 		writeError(w, http.StatusNotFound, "Session not found")
 	case errors.Is(err, provider.ErrSessionLive):

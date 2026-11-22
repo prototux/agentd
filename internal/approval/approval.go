@@ -4,8 +4,13 @@
 //
 // A request is published as a permission_request or user_question message when it opens and as a
 // permission_result or question_answer when the phone answers. When it ends another way (the hook timed
-// out, the terminal answered first, the turn was interrupted) the asker's context ends and a
-// notification says so.
+// out, the terminal answered first, the turn was interrupted) the asker's context ends, a closing
+// message (permission_result with decision "expired", or a question_answer without answers) tells
+// clients to drop the request, and a notification says why.
+//
+// Every request has an id, its toolUseId (the agent's tool_use_id, or one agentd makes up when the
+// agent sends none). An answer names it, or, from a client that sends no id, applies only when exactly
+// one request of its kind is pending: a decision must never reach a request the user did not see.
 package approval
 
 import (
@@ -18,6 +23,7 @@ import (
 	"sync"
 
 	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/ids"
 	"net.prototux/agentd/internal/provider"
 )
 
@@ -37,6 +43,10 @@ const (
 )
 
 const detailLen = 200 // permission_request.detail, as even-terminal
+
+// Expired is the permission_result decision of a request that ended without an answer from the phone
+// (an agentd extension to allowed|always|denied).
+const Expired = "expired"
 
 // Request is one pending permission or question.
 type Request struct {
@@ -81,8 +91,8 @@ func hasSuggestions(raw json.RawMessage) bool {
 }
 
 type pending struct {
-	req Request
-	ch  chan Answer // buffered: the answer never blocks the HTTP handler
+	req Request     // req.ToolUseID is the request id, unique among the session's pending requests
+	ch  chan Answer // buffered (1), filled under Broker.mu by the one take that removed the request
 }
 
 // Broker is the set of pending requests, by session.
@@ -99,8 +109,12 @@ func NewBroker(sink provider.Sink) *Broker {
 
 // Ask publishes the request and waits for the phone's answer. ok is false when ctx ends first.
 func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
-	p := &pending{req: req, ch: make(chan Answer, 1)}
+	p := &pending{ch: make(chan Answer, 1)}
 	b.mu.Lock()
+	if req.ToolUseID == "" || b.findLocked(req.SessionID, req.ToolUseID) != nil {
+		req.ToolUseID = "agentd_" + ids.Hex(8) // hook calls may carry no tool_use_id
+	}
+	p.req = req
 	b.pending[req.SessionID] = append(b.pending[req.SessionID], p)
 	b.mu.Unlock()
 	b.publish(req.SessionID, requestMessage(req))
@@ -112,16 +126,28 @@ func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
 	case <-ctx.Done():
 	}
 	b.remove(p)
+	// take fills the channel under the lock it removes the request with: after remove, either the
+	// answer is there or no answer will come.
 	select {
-	case ans = <-p.ch: // answered while the context ended: the answer still counts
+	case ans = <-p.ch:
 		b.publish(req.SessionID, resultMessage(req, ans))
 		return ans, true
 	default:
 	}
+	b.publish(req.SessionID, expiredMessage(req))
 	if req.Note != "" {
 		b.publish(req.SessionID, event.Notification{Title: req.ToolName, Message: req.Note})
 	}
 	return Answer{}, false
+}
+
+func (b *Broker) findLocked(session, reqID string) *pending {
+	for _, p := range b.pending[session] {
+		if p.req.ToolUseID == reqID {
+			return p
+		}
+	}
+	return nil
 }
 
 func (b *Broker) publish(id string, m event.Message) {
@@ -141,60 +167,64 @@ func (b *Broker) remove(p *pending) {
 	}
 }
 
-// take removes and returns the oldest pending request of a kind for a session.
-func (b *Broker) take(id string, kind Kind, check func(Request) error) (*pending, error) {
+// answer removes the pending request reqID of a kind (or, when reqID is empty, the only one) and
+// hands it the answer that build makes from it.
+func (b *Broker) answer(id, reqID string, kind Kind, build func(Request) (Answer, error)) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for i, p := range b.pending[id] {
-		if p.req.Kind != kind {
-			continue
+	var match []*pending
+	for _, p := range b.pending[id] {
+		if p.req.Kind == kind && (reqID == "" || p.req.ToolUseID == reqID) {
+			match = append(match, p)
 		}
-		if err := check(p.req); err != nil {
-			return nil, err
-		}
-		b.pending[id] = slices.Delete(b.pending[id], i, i+1)
-		if len(b.pending[id]) == 0 {
-			delete(b.pending, id)
-		}
-		return p, nil
 	}
+	what := "permission"
 	if kind == Question {
-		return nil, provider.RequestError("No question pending")
+		what = "question"
 	}
-	return nil, provider.RequestError("No permission pending")
+	switch {
+	case len(match) == 0 && reqID != "":
+		return provider.StaleError(fmt.Sprintf("The %s %s is no longer pending", what, reqID))
+	case len(match) == 0 && kind == Question:
+		return provider.RequestError("No question pending")
+	case len(match) == 0:
+		return provider.RequestError("No permission pending")
+	case len(match) > 1:
+		return provider.StaleError(fmt.Sprintf("%d %s requests are pending: name one with toolUseId", len(match), what))
+	}
+	p := match[0]
+	ans, err := build(p.req)
+	if err != nil {
+		return err
+	}
+	b.pending[id] = slices.DeleteFunc(b.pending[id], func(x *pending) bool { return x == p })
+	if len(b.pending[id]) == 0 {
+		delete(b.pending, id)
+	}
+	p.ch <- ans // buffered and filled once: never blocks
+	return nil
 }
 
-// Permission answers the oldest pending permission of a session.
-func (b *Broker) Permission(id, decision string) error {
-	p, err := b.take(id, Permission, func(r Request) error {
+// Permission answers a pending permission of a session: the request reqID (its toolUseId), or, when
+// reqID is empty, the only pending one.
+func (b *Broker) Permission(id, reqID, decision string) error {
+	return b.answer(id, reqID, Permission, func(r Request) (Answer, error) {
 		for _, o := range Options(r) {
 			if o.Key == decision {
-				return nil
+				return Answer{Decision: decision}, nil
 			}
 		}
-		return provider.RequestError(fmt.Sprintf("Decision %q was not offered", decision))
+		return Answer{}, provider.RequestError(fmt.Sprintf("Decision %q was not offered", decision))
 	})
-	if err != nil {
-		return err
-	}
-	p.ch <- Answer{Decision: decision}
-	return nil
 }
 
-// Question answers the oldest pending question of a session. answers is keyed by question text,
-// header or index; the key "" (a plain-text answer) applies to every question.
-func (b *Broker) Question(id string, answers map[string]string) error {
-	var resolved map[string]string
-	p, err := b.take(id, Question, func(r Request) error {
-		var err error
-		resolved, err = Resolve(r.Questions, answers)
-		return err
+// Question answers a pending question of a session, chosen like Permission. answers is keyed by
+// question text, header or index; the key "" (a plain-text answer) applies to every question.
+func (b *Broker) Question(id, reqID string, answers map[string]string) error {
+	return b.answer(id, reqID, Question, func(r Request) (Answer, error) {
+		resolved, err := Resolve(r.Questions, answers)
+		return Answer{Answers: resolved}, err
 	})
-	if err != nil {
-		return err
-	}
-	p.ch <- Answer{Answers: resolved}
-	return nil
 }
 
 // Resolve maps the phone's answer keys onto the question texts the agent expects.
@@ -240,7 +270,7 @@ func requestMessage(r Request) event.Message {
 
 func resultMessage(r Request, a Answer) event.Message {
 	if r.Kind == Question {
-		return event.QuestionAnswer{Answers: a.Answers}
+		return event.QuestionAnswer{Answers: a.Answers, ToolUseID: r.ToolUseID}
 	}
 	d := "denied"
 	switch a.Decision {
@@ -249,7 +279,15 @@ func resultMessage(r Request, a Answer) event.Message {
 	case AllowAlways:
 		d = "always"
 	}
-	return event.PermissionResult{ToolName: r.ToolName, Summary: event.Summarize(r.ToolName, r.Input), Decision: d}
+	return event.PermissionResult{ToolName: r.ToolName, Summary: event.Summarize(r.ToolName, r.Input), Decision: d, ToolUseID: r.ToolUseID}
+}
+
+// expiredMessage closes a request that ended without a phone answer, so clients drop its card.
+func expiredMessage(r Request) event.Message {
+	if r.Kind == Question {
+		return event.QuestionAnswer{Answers: map[string]string{}, ToolUseID: r.ToolUseID}
+	}
+	return event.PermissionResult{ToolName: r.ToolName, Summary: event.Summarize(r.ToolName, r.Input), Decision: Expired, ToolUseID: r.ToolUseID}
 }
 
 // Detail is the input shown under a permission request: the command, path or URL, else the input as

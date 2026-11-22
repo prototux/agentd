@@ -214,7 +214,8 @@ func (s *Server) permissionResponse(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Missing 'decision'")
 		return
 	}
-	s.answer(w, a.Permission(r.Context(), id, decision))
+	// toolUseId (agentd extension) names the request; without it only a lone pending one is answered.
+	s.answer(w, a.Permission(r.Context(), id, body(r).str("toolUseId"), decision))
 }
 
 func (s *Server) questionResponse(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +233,7 @@ func (s *Server) questionResponse(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal([]byte(raw), &answers) != nil {
 		answers = map[string]string{"": raw}
 	}
-	s.answer(w, a.Question(r.Context(), id, answers))
+	s.answer(w, a.Question(r.Context(), id, body(r).str("toolUseId"), answers))
 }
 
 func (s *Server) interrupt(w http.ResponseWriter, r *http.Request) {

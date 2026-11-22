@@ -27,8 +27,10 @@ func (s stub) Raw(context.Context, string, int) ([]any, error)              { re
 func (s stub) Info(context.Context) Info                                    { return Info{} }
 func (s stub) Prompt(context.Context, PromptRequest) (string, error)        { return "", ErrNotImplemented }
 func (s stub) Interrupt(context.Context, string) error                      { return ErrNotImplemented }
-func (s stub) Permission(context.Context, string, string) error             { return ErrNotImplemented }
-func (s stub) Question(context.Context, string, map[string]string) error    { return ErrNotImplemented }
+func (s stub) Permission(context.Context, string, string, string) error     { return ErrNotImplemented }
+func (s stub) Question(context.Context, string, string, map[string]string) error {
+	return ErrNotImplemented
+}
 
 func registry() *Registry {
 	r := NewRegistry()

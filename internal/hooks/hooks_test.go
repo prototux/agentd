@@ -97,7 +97,7 @@ func TestReceiverPermissionFromPhone(t *testing.T) {
 	if !rc.Hooked("term") {
 		t.Fatal("session not marked hooked")
 	}
-	if err := rc.Broker.Permission("term", approval.AllowAlways); err != nil {
+	if err := rc.Broker.Permission("term", "", approval.AllowAlways); err != nil {
 		t.Fatal(err)
 	}
 	a := <-got
@@ -120,7 +120,7 @@ func TestReceiverQuestionAndDeny(t *testing.T) {
 	for !rc.Broker.Pending("term") {
 		time.Sleep(time.Millisecond)
 	}
-	if err := rc.Broker.Question("term", map[string]string{"": "Tea"}); err != nil {
+	if err := rc.Broker.Question("term", "", map[string]string{"": "Tea"}); err != nil {
 		t.Fatal(err)
 	}
 	var out struct {
@@ -149,10 +149,10 @@ func TestReceiverQuestionAndDeny(t *testing.T) {
 	for !rc.Broker.Pending("term") {
 		time.Sleep(time.Millisecond)
 	}
-	if err := rc.Broker.Permission("term", approval.AllowAlways); err == nil {
+	if err := rc.Broker.Permission("term", "", approval.AllowAlways); err == nil {
 		t.Fatal("allowAlways accepted without suggestions")
 	}
-	rc.Broker.Permission("term", approval.Deny)
+	rc.Broker.Permission("term", "", approval.Deny)
 	if b := <-got; b != `{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"Denied from the phone"},"hookEventName":"PermissionRequest"}}` {
 		t.Fatal(b)
 	}

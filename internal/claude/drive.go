@@ -257,18 +257,18 @@ func (a *Adapter) Interrupt(ctx context.Context, id string) error {
 	return provider.ConflictError("Session is running in a terminal and cannot be interrupted from here")
 }
 
-func (a *Adapter) Permission(_ context.Context, id, decision string) error {
+func (a *Adapter) Permission(_ context.Context, id, reqID, decision string) error {
 	if a.opts.Broker == nil {
 		return provider.RequestError("No permission pending")
 	}
-	return a.opts.Broker.Permission(id, decision)
+	return a.opts.Broker.Permission(id, reqID, decision)
 }
 
-func (a *Adapter) Question(_ context.Context, id string, answers map[string]string) error {
+func (a *Adapter) Question(_ context.Context, id, reqID string, answers map[string]string) error {
 	if a.opts.Broker == nil {
 		return provider.RequestError("No question pending")
 	}
-	return a.opts.Broker.Question(id, answers)
+	return a.opts.Broker.Question(id, reqID, answers)
 }
 
 // hostedIDs lists the hosted sessions.

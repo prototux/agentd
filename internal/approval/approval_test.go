@@ -3,11 +3,13 @@ package approval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"net.prototux/agentd/internal/event"
+	"net.prototux/agentd/internal/provider"
 )
 
 type sink struct {
@@ -43,6 +45,17 @@ func waitPending(t *testing.T, b *Broker, id string) {
 	}
 }
 
+// waitPublished waits until the sink holds n messages.
+func waitPublished(t *testing.T, s *sink, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); len(s.types()) < n; {
+		if time.Now().After(deadline) {
+			t.Fatalf("published %v, want %d messages", s.types(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestPermissionRoundTrip(t *testing.T) {
 	s := &sink{}
 	b := NewBroker(s)
@@ -57,16 +70,16 @@ func TestPermissionRoundTrip(t *testing.T) {
 		done <- a
 	}()
 	waitPending(t, b, "s1")
-	if err := b.Permission("s1", "maybe"); err == nil || err.Error() != `Decision "maybe" was not offered` {
+	if err := b.Permission("s1", "", "maybe"); err == nil || err.Error() != `Decision "maybe" was not offered` {
 		t.Fatalf("bad decision: %v", err)
 	}
-	if err := b.Permission("other", Allow); err == nil || err.Error() != "No permission pending" {
+	if err := b.Permission("other", "", Allow); err == nil || err.Error() != "No permission pending" {
 		t.Fatalf("other session: %v", err)
 	}
-	if err := b.Question("s1", map[string]string{"": "x"}); err == nil || err.Error() != "No question pending" {
+	if err := b.Question("s1", "", map[string]string{"": "x"}); err == nil || err.Error() != "No question pending" {
 		t.Fatalf("question: %v", err)
 	}
-	if err := b.Permission("s1", AllowAlways); err != nil {
+	if err := b.Permission("s1", "", AllowAlways); err != nil {
 		t.Fatal(err)
 	}
 	if a := <-done; a.Decision != AllowAlways || !a.Allowed() {
@@ -103,13 +116,18 @@ func TestTimeoutPublishesNote(t *testing.T) {
 	if _, ok := b.Ask(ctx, Request{SessionID: "s", ToolName: "Bash", Note: "Answer in the terminal"}); ok {
 		t.Fatal("answered")
 	}
-	if got := s.types(); len(got) != 2 || got[1] != "notification" {
+	if got := s.types(); len(got) != 3 || got[1] != "permission_result" || got[2] != "notification" {
 		t.Fatalf("%v", got)
+	}
+	// The closing message names the request, so clients drop its card.
+	req := s.msgs[0].(event.PermissionRequest)
+	if res := s.msgs[1].(event.PermissionResult); res.Decision != Expired || req.ToolUseID == "" || res.ToolUseID != req.ToolUseID {
+		t.Fatalf("request %+v, closing %+v", req, res)
 	}
 	if b.Pending("s") {
 		t.Fatal("left pending")
 	}
-	if err := b.Permission("s", Allow); err == nil {
+	if err := b.Permission("s", "", Allow); err == nil {
 		t.Fatal("late answer accepted")
 	}
 }
@@ -141,10 +159,10 @@ func TestQuestionKeys(t *testing.T) {
 		done <- a
 	}()
 	waitPending(t, b, "q")
-	if err := b.Permission("q", Allow); err == nil {
+	if err := b.Permission("q", "", Allow); err == nil {
 		t.Fatal("permission answered a question")
 	}
-	if err := b.Question("q", map[string]string{"": "Coffee"}); err != nil {
+	if err := b.Question("q", "", map[string]string{"": "Coffee"}); err != nil {
 		t.Fatal(err)
 	}
 	if a := <-done; a.Answers["Tea or coffee?"] != "Coffee" {
@@ -161,5 +179,62 @@ func TestQuestionsDecode(t *testing.T) {
 	qs := Questions(input)
 	if len(qs) != 1 || qs[0].Header != "Beverage" || qs[0].Options[0].Label != "Tea" {
 		t.Fatalf("%+v", qs)
+	}
+}
+
+// Two requests pending in one session: an answer that names none is refused, an answer names its
+// request, and a stale id never falls through to another request.
+func TestAnswerGoesToTheNamedRequest(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	answers := map[string]chan Answer{"tA": make(chan Answer, 1), "tB": make(chan Answer, 1)}
+	for n, id := range []string{"tA", "tB"} { // A first, then B
+		go func() {
+			a, _ := b.Ask(context.Background(), Request{SessionID: "s", ToolName: "Bash", ToolUseID: id, Input: map[string]any{"command": id}})
+			answers[id] <- a
+		}()
+		waitPublished(t, s, n+1)
+	}
+	var stale provider.StaleError
+	if err := b.Permission("s", "", Allow); !errors.As(err, &stale) {
+		t.Fatalf("ambiguous answer: %v", err)
+	}
+	if err := b.Permission("s", "tB", Deny); err != nil {
+		t.Fatal(err)
+	}
+	if a := <-answers["tB"]; a.Decision != Deny {
+		t.Fatalf("B got %+v", a)
+	}
+	if err := b.Permission("s", "tB", Allow); !errors.As(err, &stale) {
+		t.Fatalf("answer to an ended request: %v", err)
+	}
+	select {
+	case a := <-answers["tA"]:
+		t.Fatalf("A answered by another request's decision: %+v", a)
+	default:
+	}
+	// One left: an answer without an id is unambiguous again.
+	if err := b.Permission("s", "", Allow); err != nil {
+		t.Fatal(err)
+	}
+	if a := <-answers["tA"]; a.Decision != Allow {
+		t.Fatalf("A got %+v", a)
+	}
+}
+
+// A request without a tool_use_id (hook calls) gets one, and two such requests get different ones.
+func TestRequestIDsAreMadeUp(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Ask(ctx, Request{SessionID: "s", ToolName: "Bash"})
+	go b.Ask(ctx, Request{SessionID: "s", ToolName: "Bash"})
+	waitPublished(t, s, 2)
+	s.mu.Lock()
+	a, c := s.msgs[0].(event.PermissionRequest).ToolUseID, s.msgs[1].(event.PermissionRequest).ToolUseID
+	s.mu.Unlock()
+	if a == "" || c == "" || a == c {
+		t.Fatalf("ids %q %q", a, c)
 	}
 }

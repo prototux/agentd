@@ -57,9 +57,11 @@ func (f *fake) Prompt(ctx context.Context, r provider.PromptRequest) (string, er
 	}
 	return "", provider.ErrNotImplemented
 }
-func (f *fake) Interrupt(context.Context, string) error          { return provider.ErrNotImplemented }
-func (f *fake) Permission(context.Context, string, string) error { return provider.ErrNotImplemented }
-func (f *fake) Question(context.Context, string, map[string]string) error {
+func (f *fake) Interrupt(context.Context, string) error { return provider.ErrNotImplemented }
+func (f *fake) Permission(context.Context, string, string, string) error {
+	return provider.ErrNotImplemented
+}
+func (f *fake) Question(context.Context, string, string, map[string]string) error {
 	return provider.ErrNotImplemented
 }
 

@@ -98,14 +98,14 @@ func TestHostedPi(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "pick one", SessionID: id}); err != nil { // queued
 		t.Fatal(err)
 	}
-	if err := a.Permission(ctx, id, "allow"); err != nil {
+	if err := a.Permission(ctx, id, "", "allow"); err != nil {
 		t.Fatal(err)
 	}
 	if r := lastResult(untilN(t, h, id, isResult, 2)); r.Text != "confirmed: true" {
 		t.Fatalf("%+v", r)
 	}
 	untilN(t, h, id, func(m event.Message) bool { _, ok := m.(event.UserQuestion); return ok }, 1)
-	if err := a.Question(ctx, id, map[string]string{"": "blue"}); err != nil {
+	if err := a.Question(ctx, id, "", map[string]string{"": "blue"}); err != nil {
 		t.Fatal(err)
 	}
 	if r := lastResult(untilN(t, h, id, isResult, 3)); r.Text != "picked: blue" {

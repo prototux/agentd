@@ -125,8 +125,10 @@ type Adapter interface {
 
 	Prompt(ctx context.Context, req PromptRequest) (sessionID string, err error)
 	Interrupt(ctx context.Context, id string) error
-	Permission(ctx context.Context, id, decision string) error
-	Question(ctx context.Context, id string, answers map[string]string) error
+	// Permission and Question answer the pending request reqID (its toolUseId), or the only pending
+	// one when reqID is empty.
+	Permission(ctx context.Context, id, reqID, decision string) error
+	Question(ctx context.Context, id, reqID string, answers map[string]string) error
 }
 
 // Info is the provider part of /info.
@@ -153,6 +155,12 @@ func (e RequestError) Error() string { return string(e) }
 type ConflictError string
 
 func (e ConflictError) Error() string { return string(e) }
+
+// StaleError answers a decision that cannot be matched to exactly one pending request (the one it
+// names has ended, or several are pending and it names none): 409 with code request_not_pending.
+type StaleError string
+
+func (e StaleError) Error() string { return string(e) }
 
 // UnsupportedError is returned for a provider name the API accepts but agentd cannot serve yet.
 type UnsupportedError struct{ Name string }

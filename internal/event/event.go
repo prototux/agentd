@@ -88,8 +88,10 @@ type PermissionRequest struct {
 type PermissionResult struct {
 	ToolName string `json:"toolName"`
 	Summary  string `json:"summary"`
-	// Decision is allowed, always or denied.
+	// Decision is allowed, always or denied; expired (agentd) when the request ended unanswered.
 	Decision string `json:"decision"`
+	// ToolUseID names the request this resolves (agentd extension).
+	ToolUseID string `json:"toolUseId,omitempty"`
 }
 
 type QuestionOption struct {
@@ -112,6 +114,8 @@ type UserQuestion struct {
 
 type QuestionAnswer struct {
 	Answers map[string]string `json:"answers"`
+	// ToolUseID names the question this resolves (agentd extension); no answers means it expired.
+	ToolUseID string `json:"toolUseId,omitempty"`
 }
 
 type Notification struct {
