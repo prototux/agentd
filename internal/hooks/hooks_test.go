@@ -525,7 +525,7 @@ func TestReceiverNamesSubagent(t *testing.T) {
 	for _, c := range []struct{ body, id, label string }{
 		{`"agent_id":"a01","agent_type":"workflow-subagent"`, "a01", "review step"},
 		{`"agent_id":"a02","agent_type":"Explore"`, "a02", "Explore"}, // no meta file: the type
-		{`"tool_use_id":"toolu_main"`, "", ""},                         // the main conversation
+		{`"tool_use_id":"toolu_main"`, "", ""},                        // the main conversation
 	} {
 		done := make(chan string, 1)
 		go func() {
