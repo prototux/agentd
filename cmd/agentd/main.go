@@ -1,8 +1,10 @@
-// Command agentd is a drop-in replacement for even-terminal that also follows coding-agent sessions
-// running in a terminal (docs/server-design.md).
+// Command agentd is a drop-in replacement for even-terminal that also follows and drives coding-agent
+// sessions running in a terminal (docs/server-design.md).
 //
-//	agentd serve [flags]   serve the API (flags: agentd serve -h)
-//	agentd pair [flags]    print the pairing URL (it contains the token)
+//	agentd serve [flags]                 serve the API (flags: agentd serve -h)
+//	agentd pair [flags]                  print the pairing URL (it contains the token)
+//	agentd claude|pi [args]              run the agent in a tmux session agentd can type into
+//	agentd hooks install|uninstall|status|relay
 //	agentd version
 package main
 
@@ -21,9 +23,12 @@ import (
 	"time"
 
 	"net.prototux/agentd/internal/api"
+	"net.prototux/agentd/internal/approval"
 	"net.prototux/agentd/internal/claude"
 	"net.prototux/agentd/internal/config"
+	"net.prototux/agentd/internal/hooks"
 	"net.prototux/agentd/internal/hub"
+	"net.prototux/agentd/internal/inject"
 	"net.prototux/agentd/internal/pi"
 	"net.prototux/agentd/internal/provider"
 )
@@ -45,6 +50,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return serve(args[1:], stderr)
 	case "pair":
 		return pair(args[1:], stdout, stderr)
+	case "hooks":
+		return hooksCmd(args[1:], os.Stdin, stdout, stderr)
+	case "claude", "pi":
+		return wrap(args[0], args[1:], stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintln(stdout, "agentd", version)
 		return 0
@@ -61,16 +70,72 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
   agentd serve [flags]   serve the even-terminal API (agentd serve -h for flags)
   agentd pair [flags]    print the pairing URL for the app (contains the token)
+  agentd claude [args]   run Claude Code in a tmux session the phone can type into
+  agentd pi [args]       the same for pi
+  agentd hooks install [--settings F] [--port N] [--wait D]
+                         add agentd's hooks to Claude Code's settings (backup first)
+  agentd hooks uninstall [--settings F]
+  agentd hooks status [--settings F] [--port N]
   agentd version
 `)
 }
 
-func registry(s config.Settings) *provider.Registry {
-	r := provider.NewRegistry()
-	r.Register(claude.New(claude.Options{Home: s.ClaudeHome}), "claude-sync")
-	r.Register(pi.New(pi.Options{Dir: s.PiDir}))
-	r.Plan("codex") // accepted by the API, not served yet; opencode and hermes register here later
-	return r
+// stack is the running server: the HTTP handler (API and hook receiver) and what shuts it down.
+type stack struct {
+	handler http.Handler
+	close   func()
+}
+
+// build wires the hub, the approval broker, the adapters and the hook receiver.
+func build(s config.Settings, log *slog.Logger) *stack {
+	var reg *provider.Registry
+	h := hub.New(func(ctx context.Context, id string) (provider.Follower, bool, error) {
+		a, _, err := reg.Find(ctx, "", id)
+		if errors.Is(err, provider.ErrNotFound) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		f, err := a.Follow(ctx, id)
+		return f, err == nil, err
+	}, hub.Options{Log: log})
+
+	secret, err := hooks.LoadSecret(s.HookSecretFile, true)
+	if err != nil {
+		// Without the secret every hook call is refused, which Claude Code treats as no hook.
+		log.Warn("hook secret unavailable: terminal sessions will not reach the phone", "err", err)
+	}
+	broker := approval.NewBroker(h)
+	stopQueue := &inject.StopQueue{}
+	tmux := &inject.Tmux{}
+	receiver := &hooks.Receiver{Secret: secret, Broker: broker, Stop: stopQueue, Sink: h, Wait: s.HookWait, Log: log}
+	ca := claude.New(claude.Options{
+		Home: s.ClaudeHome, Bin: s.ClaudeBin, IdleTimeout: s.HostedIdle, DefaultCwd: s.Cwd,
+		Sink: h, Broker: broker, Hooks: receiver, Stop: stopQueue, Tmux: tmux, Log: log,
+	})
+	pa := pi.New(pi.Options{
+		Dir: s.PiDir, Bin: s.PiBin, IdleTimeout: s.HostedIdle, DefaultCwd: s.Cwd,
+		Sink: h, Broker: broker, Tmux: tmux, Log: log,
+	})
+	receiver.Hosted = ca.IsHosted
+	reg = provider.NewRegistry()
+	reg.Register(ca, "claude-sync")
+	reg.Register(pa)
+	reg.Plan("codex") // accepted by the API, not served yet; opencode and hermes register here later
+
+	srv := &api.Server{
+		Token: s.Token, Registry: reg, Hub: h, Version: version, Expose: s.Expose(),
+		DefaultProvider: s.DefaultProvider, AllowCORS: s.AllowCORS, Log: log, LogRequests: s.Verbose,
+	}
+	mux := http.NewServeMux()
+	mux.Handle(hooks.Path, receiver) // loopback + secret, outside the token-checked API
+	mux.Handle("/", srv.Handler())
+	return &stack{handler: mux, close: func() {
+		ca.Close(5 * time.Second)
+		pa.Close(5 * time.Second)
+		h.Close()
+	}}
 }
 
 func serve(args []string, stderr io.Writer) int {
@@ -89,25 +154,9 @@ func serve(args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	reg := registry(s)
-	h := hub.New(func(ctx context.Context, id string) (provider.Follower, bool, error) {
-		a, _, err := reg.Find(ctx, "", id)
-		if errors.Is(err, provider.ErrNotFound) {
-			return nil, false, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		f, err := a.Follow(ctx, id)
-		return f, err == nil, err
-	}, hub.Options{Log: log})
-	defer h.Close()
-
-	srv := &api.Server{
-		Token: s.Token, Registry: reg, Hub: h, Version: version, Expose: s.Expose(),
-		DefaultProvider: s.DefaultProvider, AllowCORS: s.AllowCORS, Log: log, LogRequests: s.Verbose,
-	}
-	handler := srv.Handler()
+	st := build(s, log)
+	defer st.close()
+	handler := st.handler
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
