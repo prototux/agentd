@@ -17,7 +17,10 @@ type Tailer struct {
 	Path string
 	// Limit, when above the offset, makes the next Next stop at that file position (a line boundary
 	// the caller knows), then it is cleared.
-	Limit   int64
+	Limit int64
+	// OnReset, when set, is called when reading starts over (before the first line of the new file),
+	// so a caller folding the lines can drop what it folded.
+	OnReset func()
 	offset  int64
 	partial []byte
 	skip    bool // inside an over-long line, dropping bytes until its newline
@@ -32,26 +35,36 @@ func (t *Tailer) Offset() int64 { return t.offset }
 // Next reads what was appended and returns the complete lines (without "\n"). A file that shrank was
 // replaced or truncated: reading starts over and reset is true.
 func (t *Tailer) Next() (lines [][]byte, reset bool, err error) {
+	reset, err = t.Each(func(line []byte) { lines = append(lines, line) })
+	return lines, reset, err
+}
+
+// Each is Next without collecting: fn gets each complete line as it is read, so a large file is
+// scanned in constant memory. fn must not keep the slice past the call unless it copies it.
+func (t *Tailer) Each(fn func(line []byte)) (reset bool, err error) {
 	fi, err := os.Stat(t.Path)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	// A file that shrank, or another file under the same name (replaced by a rename), starts over.
 	if fi.Size() < t.offset || (t.file != nil && !os.SameFile(fi, t.file)) {
 		t.offset, t.partial, t.skip, reset = 0, nil, false, true
+		if t.OnReset != nil {
+			t.OnReset()
+		}
 	}
 	t.file = fi
 	if fi.Size() == t.offset && fi.ModTime().UnixNano() == t.modTime {
-		return nil, reset, nil
+		return reset, nil
 	}
 	t.size, t.modTime = fi.Size(), fi.ModTime().UnixNano()
 	f, err := os.Open(t.Path)
 	if err != nil {
-		return nil, reset, err
+		return reset, err
 	}
 	defer f.Close()
 	if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
-		return nil, reset, err
+		return reset, err
 	}
 	buf := make([]byte, 256<<10)
 	for {
@@ -62,7 +75,7 @@ func (t *Tailer) Next() (lines [][]byte, reset bool, err error) {
 		n, rerr := f.Read(chunk)
 		if n > 0 {
 			t.offset += int64(n)
-			lines = t.split(chunk[:n], lines)
+			t.split(chunk[:n], fn)
 		}
 		if t.Limit > 0 && t.offset >= t.Limit {
 			t.Limit = 0
@@ -72,13 +85,13 @@ func (t *Tailer) Next() (lines [][]byte, reset bool, err error) {
 			break
 		}
 		if rerr != nil {
-			return lines, reset, rerr
+			return reset, rerr
 		}
 	}
-	return lines, reset, nil
+	return reset, nil
 }
 
-func (t *Tailer) split(chunk []byte, lines [][]byte) [][]byte {
+func (t *Tailer) split(chunk []byte, fn func([]byte)) {
 	for len(chunk) > 0 {
 		i := bytes.IndexByte(chunk, '\n')
 		if i < 0 {
@@ -88,7 +101,7 @@ func (t *Tailer) split(chunk []byte, lines [][]byte) [][]byte {
 					t.partial, t.skip = nil, true
 				}
 			}
-			return lines
+			return
 		}
 		if t.skip {
 			t.skip = false
@@ -96,12 +109,11 @@ func (t *Tailer) split(chunk []byte, lines [][]byte) [][]byte {
 			line := append(t.partial, chunk[:i]...)
 			t.partial = nil
 			if line = bytes.TrimSpace(line); len(line) > 0 {
-				lines = append(lines, line)
+				fn(line)
 			}
 		}
 		chunk = chunk[i+1:]
 	}
-	return lines
 }
 
 // ReadHead returns up to max bytes from the start of a file, cut after the last complete line.

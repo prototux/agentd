@@ -85,3 +85,20 @@ func TestTailerLimitAndReplacedFile(t *testing.T) {
 		t.Fatalf("replaced: reset %v, %q", reset, lines)
 	}
 }
+
+func TestEachStreamsAndReportsReset(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.jsonl")
+	appendFile(t, p, "{\"a\":1}\n{\"b\":2}\n{\"c\"")
+	resets := 0
+	var got []string
+	tl := &Tailer{Path: p, OnReset: func() { resets++; got = nil }}
+	collect := func(line []byte) { got = append(got, string(line)) }
+	if reset, err := tl.Each(collect); err != nil || reset || len(got) != 2 {
+		t.Fatalf("first: %q %v %v", got, reset, err)
+	}
+	// Replaced by a shorter file: OnReset runs before the new file's lines.
+	os.WriteFile(p, []byte("{\"z\":0}\n"), 0o600)
+	if reset, _ := tl.Each(collect); !reset || resets != 1 || len(got) != 1 || got[0] != `{"z":0}` {
+		t.Fatalf("after reset: %q %v %d", got, reset, resets)
+	}
+}
