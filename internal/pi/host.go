@@ -56,9 +56,20 @@ type hostedPi struct {
 	hasCost  bool
 	turnAt   time.Time
 	idle     *time.Timer
+
+	// gate is closed when the approval extension reports itself loaded (its setStatus on
+	// session_start); nil when the adapter loads no extension. No prompt is sent before (S8).
+	gate     chan struct{}
+	gateOnce sync.Once
 }
 
 var errClosing = errors.New("the hosted process is ending")
+
+// extensionStatusKey is the status the approval extension sets on session_start (approval-extension.ts).
+const extensionStatusKey = "agentd-approval"
+
+// defaultExtensionWait is how long a new hosted pi has to report its approval extension loaded.
+const defaultExtensionWait = 15 * time.Second
 
 func (a *Adapter) log() *slog.Logger {
 	if a.opts.Log != nil {
@@ -107,6 +118,9 @@ func (a *Adapter) startPi(id, cwd, resumePath, forkPath, model string) (*hostedP
 	cmd.WaitDelay = 5 * time.Second // a descendant holding stderr must not keep the host registered
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	h := &hostedPi{a: a, id: id, cwd: cwd, started: time.Now(), cmd: cmd, exited: make(chan struct{}), dialogs: map[string]context.CancelFunc{}, toolArgs: map[string]map[string]any{}}
+	if a.opts.Extension != "" {
+		h.gate = make(chan struct{})
+	}
 	cmd.Stderr = writerFunc(func(p []byte) (int, error) {
 		h.smu.Lock()
 		defer h.smu.Unlock()
@@ -136,7 +150,56 @@ func (a *Adapter) startPi(id, cwd, resumePath, forkPath, model string) (*hostedP
 	}
 	a.log().Info("hosted pi started", "session", id, "pid", cmd.Process.Pid, "cwd", cwd)
 	go h.read(stdout)
+	if err := h.waitGate(); err != nil {
+		// pi may start without an extension it could not load, or a newer pi may not run it: a pi
+		// whose gate never reported in would run every tool unasked.
+		a.log().Error("hosted pi ended: its approval extension did not load", "session", id, "err", err)
+		h.kill()
+		select {
+		case <-h.exited:
+		case <-time.After(10 * time.Second):
+		}
+		return nil, err
+	}
 	return h, nil
+}
+
+// waitGate waits until the approval extension has reported itself loaded (immediately when the
+// adapter loads none).
+func (h *hostedPi) waitGate() error {
+	if h.gate == nil {
+		return nil
+	}
+	wait := h.a.opts.ExtensionWait
+	if wait <= 0 {
+		wait = defaultExtensionWait
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-h.gate:
+		return nil
+	case <-h.exited:
+		return fmt.Errorf("pi exited before its approval extension loaded%s", h.stderrTail())
+	case <-t.C:
+		return fmt.Errorf("pi did not report its approval extension (%s) loaded within %s", h.a.opts.Extension, wait)
+	}
+}
+
+func (h *hostedPi) openGate() {
+	if h.gate != nil {
+		h.gateOnce.Do(func() { close(h.gate) })
+	}
+}
+
+// stderrTail is ": <what pi wrote to stderr>", or "" when it wrote nothing.
+func (h *hostedPi) stderrTail() string {
+	h.smu.Lock()
+	defer h.smu.Unlock()
+	if s := strings.TrimSpace(h.stderr.String()); s != "" {
+		return ": " + event.Truncate(event.OneLine(s), 300)
+	}
+	return ""
 }
 
 type writerFunc func([]byte) (int, error)
@@ -165,6 +228,9 @@ func (h *hostedPi) send(v any) error {
 }
 
 func (h *hostedPi) prompt(text string) error {
+	if err := h.waitGate(); err != nil { // startPi waited already: this only guards a racing caller
+		return err
+	}
 	h.mu.Lock()
 	select {
 	case <-h.exited:
@@ -272,12 +338,7 @@ func (h *hostedPi) read(stdout io.Reader) {
 	h.mu.Unlock()
 	h.a.log().Info("hosted pi exited", "session", h.id, "err", err)
 	if busy {
-		h.smu.Lock()
-		text := "pi exited"
-		if s := strings.TrimSpace(h.stderr.String()); s != "" {
-			text += ": " + event.Truncate(event.OneLine(s), 300)
-		}
-		h.smu.Unlock()
+		text := "pi exited" + h.stderrTail()
 		h.publish(event.Result{Success: false, Text: text, SessionID: h.id, Provider: Name}, h.status(event.StateIdle))
 	}
 	if queued > 0 {
@@ -313,10 +374,14 @@ type rpcLine struct {
 	Message    json.RawMessage `json:"message"` // turn_end: the assistant message; dialogs: a string
 	Aborted    bool            `json:"aborted"`
 	// extension_ui_request
-	Method  string   `json:"method"`
-	Title   string   `json:"title"`
-	Options []string `json:"options"`
-	Timeout int64    `json:"timeout"`
+	Method    string   `json:"method"`
+	Title     string   `json:"title"`
+	Options   []string `json:"options"`
+	Timeout   int64    `json:"timeout"`
+	StatusKey string   `json:"statusKey"`
+	// extension_error
+	ExtensionPath string `json:"extensionPath"`
+	Hook          string `json:"event"`
 }
 
 func (h *hostedPi) handle(line []byte) {
@@ -377,8 +442,27 @@ func (h *hostedPi) handle(line []byte) {
 			h.settled(false)
 		}
 	case "extension_ui_request":
+		if ev.Method == "setStatus" && ev.StatusKey == extensionStatusKey {
+			h.openGate()
+			return
+		}
 		h.dialog(ev)
+	case "extension_error":
+		h.extensionError(ev)
 	}
+}
+
+// extensionError ends the hosted pi when the approval extension fails: pi logs the error and goes on
+// (extensions.md, "Error Handling"), which for this extension could mean tools that run unasked.
+func (h *hostedPi) extensionError(ev rpcLine) {
+	ext := h.a.opts.Extension
+	if ext == "" || filepath.Clean(ev.ExtensionPath) != filepath.Clean(ext) {
+		h.a.log().Warn("pi extension error", "session", h.id, "extension", ev.ExtensionPath, "event", ev.Hook, "err", ev.Error)
+		return
+	}
+	h.a.log().Error("hosted pi ended: its approval extension failed", "session", h.id, "event", ev.Hook, "err", ev.Error)
+	h.publish(event.Error{Message: "The approval extension failed (" + event.Truncate(event.OneLine(ev.Error), 200) + "), so agentd ended this pi session"})
+	h.kill()
 }
 
 func (h *hostedPi) assistantEvent(kind, delta string) []event.Message {
@@ -476,8 +560,12 @@ func (h *hostedPi) dialog(ev rpcLine) {
 	switch ev.Method {
 	case "confirm":
 		req.Description, req.Input = text, map[string]any{"message": text}
+		var input map[string]any
 		if key, ok := gatedTools[ev.Title]; ok { // the approval extension: title tool, message command or path
 			req.Input = map[string]any{key: text}
+		} else if json.Unmarshal([]byte(text), &input) == nil && input != nil {
+			// The approval extension on any other tool (MCP, extension tools): the message is its input.
+			req.Description, req.Input = "", input
 		}
 	case "select", "input", "editor":
 		q := event.Question{Question: firstNonEmpty(ev.Title, "pi asks")}

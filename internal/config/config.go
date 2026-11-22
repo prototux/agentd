@@ -111,7 +111,8 @@ func DefaultHookSecretFile() string {
 	return filepath.Join(home, ".config", "agentd", "hook-secret")
 }
 
-// DefaultPiExtension is where the pi approval extension is written.
+// DefaultPiExtension is where the pi approval extension is written. Without a home directory the
+// path is relative, which pi.InstallExtension refuses: hosted pi then does not start.
 func DefaultPiExtension() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "agentd", "pi-approval.ts")

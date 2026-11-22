@@ -222,6 +222,21 @@ func TestHostedPiLoadsApprovalExtension(t *testing.T) {
 		}
 	}
 
+	// Any other tool (MCP, extension tools) is asked about too, its input shown like a Claude tool's.
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "mcp", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	msgs = untilN(t, h, id, func(m event.Message) bool { _, ok := m.(event.PermissionRequest); return ok }, 2)
+	if pr := msgs[len(msgs)-1].(event.PermissionRequest); pr.ToolName != "mcp__fs__write_file" || pr.Detail != "notes.txt" {
+		t.Fatalf("%+v", pr)
+	}
+	if err := a.Permission(ctx, id, msgs[len(msgs)-1].(event.PermissionRequest).ToolUseID, "deny"); err != nil {
+		t.Fatal(err)
+	}
+	if r := lastResult(untilN(t, h, id, isResult, 3)); r.Text != "confirmed: false" {
+		t.Fatalf("%+v", r)
+	}
+
 	// A hosted pi does not start when the extension cannot be written.
 	blocked := filepath.Join(t.TempDir(), "file")
 	os.WriteFile(blocked, nil, 0o600)
@@ -260,5 +275,95 @@ func TestInstallExtension(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
 		t.Fatalf("temporary files left: %v", entries)
+	}
+}
+
+// S8: a pi that does not report its approval extension loaded is ended before any prompt reaches it.
+func TestHostedPiWithoutItsExtensionIsEnded(t *testing.T) {
+	ext := filepath.Join(t.TempDir(), "agentd", "pi-approval.ts")
+	a, h, root := hostedPiAdapter(t, func(o *Options) {
+		o.Extension, o.ExtensionWait = ext, 300*time.Millisecond
+		o.HostEnv = append(o.HostEnv, "AGENTD_FAKE_PI_GATE=off")
+	})
+	_, err := a.Prompt(context.Background(), provider.PromptRequest{Text: "say hi", Cwd: root})
+	if err == nil || !strings.Contains(err.Error(), "approval extension") {
+		t.Fatalf("started without its gate: %v", err)
+	}
+	if ids := a.hostedIDs(); len(ids) != 0 {
+		t.Fatalf("still hosted: %v", ids)
+	}
+	a.hmu.Lock()
+	var started []string
+	for id := range a.wasHosted {
+		started = append(started, id)
+	}
+	a.hmu.Unlock()
+	if len(started) != 1 {
+		t.Fatalf("started %v", started)
+	}
+	for _, id := range started {
+		for _, e := range h.After(id, 0) {
+			if _, ok := e.Msg.(event.UserPrompt); ok {
+				t.Fatal("the prompt was sent")
+			}
+		}
+	}
+}
+
+// S8: an error from the approval extension ends the hosted pi; pi itself would go on.
+func TestHostedPiEndsOnApprovalExtensionError(t *testing.T) {
+	ext := filepath.Join(t.TempDir(), "agentd", "pi-approval.ts")
+	a, h, root := hostedPiAdapter(t, func(o *Options) { o.Extension = ext })
+	id, err := a.Prompt(context.Background(), provider.PromptRequest{Text: "exterr", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := untilN(t, h, id, isResult, 1)
+	if r := lastResult(msgs); r.Success || !strings.HasPrefix(r.Text, "pi exited") {
+		t.Fatalf("%+v", r)
+	}
+	var said bool
+	for _, m := range msgs {
+		if e, ok := m.(event.Error); ok && strings.Contains(e.Message, "approval extension failed (boom)") {
+			said = true
+		}
+	}
+	if !said {
+		t.Fatalf("no error shown: %s", types(msgs))
+	}
+	for deadline := time.Now().Add(5 * time.Second); a.IsHosted(id); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("still hosted")
+		}
+	}
+}
+
+// The extension's folder is tightened when it exists already, a symlink in place of the file is replaced
+// (its target untouched), and a relative path (no HOME) is refused: pi would resolve it in the project.
+func TestInstallExtensionGuardsItsLocation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cfg")
+	os.Mkdir(dir, 0o775)
+	os.Chmod(dir, 0o775) // umask may have masked the group bit
+	target := filepath.Join(t.TempDir(), "elsewhere.ts")
+	os.WriteFile(target, approvalExtension, 0o644)
+	path := filepath.Join(dir, "pi-approval.ts")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallExtension(path); err != nil {
+		t.Fatal(err)
+	}
+	di, _ := os.Stat(dir)
+	fi, _ := os.Lstat(path)
+	if di.Mode().Perm() != 0o700 || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("modes dir %v file %v", di.Mode(), fi.Mode())
+	}
+	if ti, _ := os.Stat(target); ti.Mode().Perm() != 0o644 {
+		t.Fatalf("followed the symlink: %v", ti.Mode())
+	}
+	for _, p := range []string{"", ".config/agentd/pi-approval.ts"} {
+		if err := InstallExtension(p); err == nil {
+			t.Fatalf("%q accepted", p)
+		}
 	}
 }

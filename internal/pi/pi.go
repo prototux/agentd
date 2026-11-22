@@ -48,10 +48,13 @@ type Options struct {
 	// Extension is where the approval extension is written and loaded from (-e) for every hosted pi;
 	// empty: none (tests with the fake pi).
 	Extension string
-	Sink      provider.Sink
-	Broker    *approval.Broker
-	Tmux      *inject.Tmux
-	Log       *slog.Logger
+	// ExtensionWait is how long a new hosted pi has to report the extension loaded before agentd ends
+	// it (0: 15s).
+	ExtensionWait time.Duration
+	Sink          provider.Sink
+	Broker        *approval.Broker
+	Tmux          *inject.Tmux
+	Log           *slog.Logger
 }
 
 type Adapter struct {

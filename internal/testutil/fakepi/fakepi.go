@@ -6,10 +6,14 @@
 //	contains "gate"     the agentd approval extension's confirm for bash, then "confirmed: <bool>"
 //	contains "confirm"  an extension confirm dialog, then "confirmed: <bool>"
 //	contains "pick"     an extension select dialog, then "picked: <value>"
+//	contains "mcp"      the approval extension's confirm for an MCP tool (input as JSON), then "confirmed: <bool>"
+//	contains "exterr"   an extension_error from the -e extension, then waits to be killed
 //	contains "sleep"    a bash tool call that runs until abort
 //	otherwise           "echo: <prompt>"
 //
-// It writes the session file under $PI_CODING_AGENT_DIR/sessions like pi does.
+// It writes the session file under $PI_CODING_AGENT_DIR/sessions like pi does. Started with -e, it sets
+// the approval extension's status on startup as the real extension does, unless AGENTD_FAKE_PI_GATE is
+// "off" (an extension pi did not load).
 package fakepi
 
 import (
@@ -26,6 +30,7 @@ import (
 
 type fake struct {
 	id, cwd string
+	ext     string // the -e path
 	out     *json.Encoder
 	in      chan map[string]any
 	file    *os.File
@@ -44,6 +49,8 @@ func Main() {
 			f.id = args[i+1]
 		case "--session":
 			session = args[i+1]
+		case "-e":
+			f.ext = args[i+1]
 		}
 	}
 	if session != "" {
@@ -67,6 +74,9 @@ func Main() {
 		}
 		close(f.in)
 	}()
+	if f.ext != "" && os.Getenv("AGENTD_FAKE_PI_GATE") != "off" {
+		f.emit(map[string]any{"type": "extension_ui_request", "id": ids.UUID(), "method": "setStatus", "statusKey": "agentd-approval", "statusText": "on"})
+	}
 	for cmd := range f.in {
 		switch cmd["type"] {
 		case "prompt":
@@ -139,6 +149,13 @@ func (f *fake) turn(prompt string) {
 	case strings.Contains(prompt, "gate"):
 		r := f.dialog(map[string]any{"method": "confirm", "title": "bash", "message": "rm -rf build"})
 		f.text(fmt.Sprintf("confirmed: %v", r["confirmed"]))
+	case strings.Contains(prompt, "mcp"):
+		r := f.dialog(map[string]any{"method": "confirm", "title": "mcp__fs__write_file", "message": `{"path":"notes.txt","content":"x"}`})
+		f.text(fmt.Sprintf("confirmed: %v", r["confirmed"]))
+	case strings.Contains(prompt, "exterr"):
+		f.emit(map[string]any{"type": "extension_error", "extensionPath": f.ext, "event": "tool_call", "error": "boom"})
+		for range f.in { // the real pi goes on; agentd ends it
+		}
 	case strings.Contains(prompt, "confirm"):
 		r := f.dialog(map[string]any{"method": "confirm", "title": "Allow bash?", "message": "echo hi", "timeout": 60000})
 		f.text(fmt.Sprintf("confirmed: %v", r["confirmed"]))
