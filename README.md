@@ -38,3 +38,23 @@ Terminal sessions keep `--hook-wait`.
 Hosted pi loads agentd's approval extension (`-e ~/.config/agentd/pi-approval.ts`, embedded in the binary,
 rewritten 0600 whenever it differs): `bash`, `powershell`, `write` and `edit` calls ask the phone first and are
 blocked unless allowed. A hosted pi does not start when the file cannot be written.
+
+## Install as a service
+
+`contrib/agentd.service` is a systemd user unit (`agentd serve`, restarted on failure). It holds no secrets and no
+flags: token, port and network mode come from `~/.even-terminal/config.json`. Switching over from even-terminal
+(decision S9):
+
+```sh
+go build -o ~/.local/bin/agentd ./cmd/agentd             # through ~/.cache/amtest/heavy.sh on the workstation
+~/.local/bin/agentd hooks install                         # backs up ~/.claude/settings.json first
+install -Dm644 contrib/agentd.service ~/.config/systemd/user/agentd.service
+systemctl --user daemon-reload
+# stop even-terminal now: both use port 3456
+systemctl --user enable --now agentd
+systemctl --user status agentd
+journalctl --user -u agentd -f                            # logs
+loginctl enable-linger "$USER"                            # optional: keep it running while logged out
+```
+
+To go back: `systemctl --user disable --now agentd`, `~/.local/bin/agentd hooks uninstall`, start even-terminal.

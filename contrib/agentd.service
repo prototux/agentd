@@ -1,0 +1,30 @@
+# agentd as a systemd user service (docs/decisions.md S9). Install steps: README.md, "Install as a service".
+#
+# Network mode, port and token come from ~/.even-terminal/config.json, as for even-terminal, so this file
+# needs no flags: "network.mode" lan listens on every interface, tailscale on the Tailscale IPv4 address
+# (and loopback), interface on that interface's IPv4 address (and loopback). Add --loopback, --lan,
+# --tailscale, -i <if> or --port to ExecStart only to override that file.
+#
+# No secrets here: the token stays in the even-terminal config (or BRIDGE_TOKEN in an EnvironmentFile kept
+# 0600), the hook secret in ~/.config/agentd/hook-secret.
+
+[Unit]
+Description=agentd: even-terminal compatible bridge for Claude Code and pi sessions
+# A user manager may not see the system's network-online.target; if the Tailscale or interface address
+# is not up yet, agentd exits with an error and Restart= tries again.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agentd serve
+# Hosted sessions run claude and pi from PATH; a user manager's default PATH lacks ~/.local/bin.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+# On stop agentd ends its hosted claude and pi processes itself (5 s each at most) before systemd kills
+# what is left.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
