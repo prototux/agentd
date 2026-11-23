@@ -110,7 +110,7 @@ func TestHostedCodex(t *testing.T) {
 	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "args", SessionID: id}); err != nil {
 		t.Fatal(err)
 	}
-	if r := lastResult(untilN(t, h, id, isResult, 2)); r.Text != "args: app-server policy=on-request sandbox=workspace-write" {
+	if r := lastResult(untilN(t, h, id, isResult, 2)); r.Text != hostedArgs {
 		t.Fatalf("%+v", r)
 	}
 
@@ -282,7 +282,19 @@ func TestHostedCodexResumeAndFork(t *testing.T) {
 	if fh, _ := a.History(ctx, fork, 10); len(fh) != 6 || fh[0].Text != "first" {
 		t.Fatalf("fork history %+v", fh)
 	}
+	// The fork is opened sandboxed and asking the phone as well: without the overrides in thread/fork it
+	// would keep whatever sandbox the parent or config.toml had (danger-full-access never asks).
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "args", SessionID: fork}); err != nil {
+		t.Fatal(err)
+	}
+	if r := lastResult(untilN(t, h, fork, isResult, 2)); r.Text != hostedArgs {
+		t.Fatalf("fork %+v", r)
+	}
 }
+
+// hostedArgs is the fake's "args" answer for a thread agentd opened: sandboxed and asking the user, on the
+// thread and on every turn, whatever config.toml says.
+const hostedArgs = "args: app-server policy=on-request sandbox=workspace-write reviewer=user turnSandbox=workspaceWrite"
 
 func TestHostedCodexWriterConflict(t *testing.T) {
 	home := codexHome(t)

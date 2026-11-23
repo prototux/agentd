@@ -8,7 +8,9 @@
 // held elsewhere fails with "thread <id> already has an active writer". AGENTD_FAKE_CODEX_HISTORY picks
 // the rollout's history mode (paginated by default, or legacy). Prompts pick the script:
 //
-//	contains "args"     "args: <argv> policy=<approvalPolicy> sandbox=<sandbox>"
+//	contains "args"     "args: <argv> policy=<approvalPolicy> sandbox=<sandbox> reviewer=<approvalsReviewer>
+//	                    turnSandbox=<sandboxPolicy.type of the last turn/start>" (a fork opened without a
+//	                    sandbox reports "inherited": Codex keeps the parent's or config.toml's)
 //	contains "run"      a command approval request, then "decision: <decision>"
 //	contains "edit"     a file change approval request, then "decision: <decision>"
 //	contains "ask"      a requestUserInput question, then "answer: <answer>"
@@ -21,6 +23,7 @@ package fakecodex
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -56,6 +59,8 @@ type fake struct {
 	cwd       string
 	policy    string
 	sandbox   string
+	reviewer  string
+	turnBox   string // sandboxPolicy.type of the last turn/start that sent one
 	rollout   *os.File
 	lock      *os.File
 	nextReq   int
@@ -152,7 +157,7 @@ func (f *fake) request(m msg) {
 			f.fail(m.ID, -32600, err.Error())
 			return
 		}
-		f.policy, f.sandbox = str("approvalPolicy"), str("sandbox")
+		f.policy, f.sandbox, f.reviewer = str("approvalPolicy"), str("sandbox"), str("approvalsReviewer")
 		f.respond(m.ID, f.thread())
 		f.notify("thread/started", f.thread())
 	case "thread/resume":
@@ -168,7 +173,7 @@ func (f *fake) request(m msg) {
 		}
 		f.rollout, _ = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 		f.threadID, f.cwd = id, str("cwd")
-		f.policy, f.sandbox = str("approvalPolicy"), str("sandbox")
+		f.policy, f.sandbox, f.reviewer = str("approvalPolicy"), str("sandbox"), str("approvalsReviewer")
 		f.respond(m.ID, f.thread())
 	case "thread/fork":
 		path := f.find(str("threadId"))
@@ -184,10 +189,13 @@ func (f *fake) request(m msg) {
 			}
 		}
 		cwd, _ := os.Getwd()
-		if err := f.open(ids.UUID(), cwd, lines); err != nil {
+		if err := f.open(ids.UUID(), cmp.Or(str("cwd"), cwd), lines); err != nil {
 			f.fail(m.ID, -32600, err.Error())
 			return
 		}
+		// ThreadForkParams takes the same overrides as resume (§7.3); what is not sent is inherited.
+		f.policy, f.sandbox, f.reviewer = cmp.Or(str("approvalPolicy"), "inherited"), cmp.Or(str("sandbox"), "inherited"),
+			cmp.Or(str("approvalsReviewer"), "inherited")
 		f.respond(m.ID, f.thread())
 		f.notify("thread/started", f.thread())
 	case "turn/start":
@@ -202,6 +210,12 @@ func (f *fake) request(m msg) {
 		f.busy, f.interrupt = true, make(chan struct{})
 		if v := str("approvalPolicy"); v != "" {
 			f.policy = v
+		}
+		if v := str("approvalsReviewer"); v != "" {
+			f.reviewer = v
+		}
+		if sp, ok := p["sandboxPolicy"].(map[string]any); ok {
+			f.turnBox, _ = sp["type"].(string)
 		}
 		f.mu.Unlock()
 		var text string
@@ -355,7 +369,8 @@ func (f *fake) turn(turn, prompt string) {
 	reply := func(s string) { f.text(turn, s); last = s }
 	switch {
 	case strings.Contains(prompt, "args"):
-		reply(fmt.Sprintf("args: %s policy=%s sandbox=%s", strings.Join(os.Args[1:], " "), f.policy, f.sandbox))
+		reply(fmt.Sprintf("args: %s policy=%s sandbox=%s reviewer=%s turnSandbox=%s", strings.Join(os.Args[1:], " "),
+			f.policy, f.sandbox, f.reviewer, f.turnBox))
 	case strings.Contains(prompt, "run"):
 		f.command(turn, "call_run", "rm -rf build")
 		r := f.ask("item/commandExecution/requestApproval", map[string]any{"turnId": turn, "itemId": "call_run",

@@ -24,7 +24,7 @@ import (
 //	lock held by agentd's own child     hosted
 //	lock held by the shared daemon      terminal, watch only (daemon driving is an owner decision)
 //	lock held by another process        terminal (an embedded TUI: tmux when it has a pane)
-//	no lock file, or nobody holds it    ended
+//	no lock file, or nobody holds it    ended, unless a TUI without a lock writes it (unlockedTUIs)
 //	lock file but /proc/locks unreadable unknown (force needed to resume)
 
 // owner is what the lock table says about one thread.
@@ -145,15 +145,23 @@ func (a *Adapter) isTUI(pid int) bool {
 	return err == nil && isTUICommand(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
 }
 
-// tuis lists codex TUI processes that name a thread on their command line (codex resume <id>, codex fork
-// <id>); a new TUI session has no id in its arguments.
-func (a *Adapter) tuis() map[string]int {
+// threadArg is the thread id a codex TUI names on its command line (codex resume <id>, codex fork
+// <id>), "" for a new session.
+func threadArg(args []string) string {
+	for _, arg := range args[1:] {
+		if provider.ValidID(arg) && len(arg) >= 32 { // a thread UUID
+			return arg
+		}
+	}
+	return ""
+}
+
+// tuis maps the threads named on codex TUI command lines to their process.
+func tuis(procs []procscan.Proc) map[string]int {
 	out := map[string]int{}
-	for _, p := range a.opts.Proc.Find(isTUICommand) {
-		for _, arg := range p.Args[1:] {
-			if provider.ValidID(arg) && len(arg) >= 32 { // a thread UUID
-				out[arg] = p.PID
-			}
+	for _, p := range procs {
+		if id := threadArg(p.Args); id != "" {
+			out[id] = p.PID
 		}
 	}
 	return out
@@ -179,7 +187,8 @@ func (a *Adapter) isHostedPID(pid int) bool {
 	return false
 }
 
-// liveness maps thread ids with a lock file to their owner (cached for ProcTTL).
+// liveness maps thread ids to their owner (cached for ProcTTL): from the writer locks, then from the
+// processes for TUIs that hold none (unlockedTUIs).
 func (a *Adapter) liveness() map[string]owner {
 	a.mu.Lock()
 	if a.scan.owners != nil && time.Since(a.scan.at) < a.opts.ProcTTL {
@@ -190,13 +199,15 @@ func (a *Adapter) liveness() map[string]owner {
 	a.mu.Unlock()
 
 	out := map[string]owner{}
+	procs := a.opts.Proc.Find(isTUICommand)
+	named := tuis(procs)
+	holders := map[int]bool{} // processes that hold a writer lock
+	daemon := a.daemonPID()
 	dir := filepath.Join(a.opts.Home, "thread-writer-locks")
 	entries, _ := os.ReadDir(dir)
 	if len(entries) > 0 {
 		raw, err := os.ReadFile(a.opts.Locks)
 		locks := parseLocks(raw)
-		daemon := a.daemonPID()
-		var tuis map[string]int
 		for _, e := range entries {
 			id, ok := strings.CutSuffix(e.Name(), ".lock")
 			if !ok || !provider.ValidID(id) {
@@ -210,26 +221,84 @@ func (a *Adapter) liveness() map[string]owner {
 			if !held {
 				continue // a stale file: the writer exited (§6.2)
 			}
+			holders[h.pid] = true
 			o := owner{liveness: provider.Terminal, pid: h.pid}
 			switch {
 			case a.isHostedPID(h.pid):
 				o.liveness = provider.Hosted
 			case daemon > 0 && h.pid == daemon:
 				o.daemon = true
-				if tuis == nil {
-					tuis = a.tuis()
-				}
-				o.tui = tuis[id]
+				o.tui = named[id]
 			case a.isTUI(h.pid):
 				o.tui = h.pid // an embedded TUI writes its thread itself
 			}
 			out[id] = o
 		}
 	}
+	if daemon == 0 { // with the daemon, TUIs are its clients and hold no lock (§6.3)
+		a.unlockedTUIs(out, procs, holders)
+	}
 	a.mu.Lock()
 	a.scan = liveScan{at: time.Now(), owners: out}
 	a.mu.Unlock()
 	return out
+}
+
+// unlockedTUIs covers a Codex that writes threads without the writer lock (older releases; the lock
+// belongs to the thread store, §6.2): a TUI process that neither holds a lock nor is the parent of one
+// that does (the npm wrapper of the native binary) writes some thread without saying which. A thread it
+// names on its command line is terminal. A new session names none, so the threads of its directory are
+// attributed as for Claude (procscan.Attribute): one it surely writes is terminal (typed into when it
+// has a pane), the others it may write are unknown, so that resuming them needs force (S8). Rejected:
+// trusting "no lock" (two writers on one rollout), and a cli_version cut-off (the release that brought
+// the lock is not known here).
+func (a *Adapter) unlockedTUIs(out map[string]owner, procs []procscan.Proc, holders map[int]bool) {
+	covered := map[int]bool{}
+	for pid := range holders {
+		for i := 0; pid > 1 && i < 16; i++ {
+			covered[pid] = true
+			pid = a.opts.Proc.Parent(pid)
+		}
+	}
+	byDir := map[string][]procscan.Proc{}
+	for _, p := range procs {
+		if covered[p.PID] {
+			continue
+		}
+		if id := threadArg(p.Args); id != "" {
+			if _, ok := out[id]; !ok {
+				out[id] = owner{liveness: provider.Terminal, pid: p.PID, tui: p.PID}
+			}
+			continue
+		}
+		if p.Cwd != "" {
+			byDir[filepath.Clean(p.Cwd)] = append(byDir[filepath.Clean(p.Cwd)], p)
+		}
+	}
+	if len(byDir) == 0 {
+		return
+	}
+	cands := map[string][]procscan.Candidate{}
+	for _, f := range a.files() {
+		m := a.meta(f)
+		dir := filepath.Clean(m.cwd)
+		if _, ok := byDir[dir]; !ok || m.id == "" {
+			continue
+		}
+		if _, ok := out[m.id]; ok || a.IsHosted(m.id) {
+			continue
+		}
+		cands[dir] = append(cands[dir], procscan.Candidate{ID: m.id, Mod: f.mod})
+	}
+	for dir, ps := range byDir {
+		for id, m := range a.opts.Proc.Attribute(ps, cands[dir]) {
+			if m.Exact {
+				out[id] = owner{liveness: provider.Terminal, pid: m.PID, tui: m.PID}
+			} else {
+				out[id] = owner{liveness: provider.Unknown, pid: m.PID}
+			}
+		}
+	}
 }
 
 // forgetLiveness drops the cached scan (a hosted process started or ended).

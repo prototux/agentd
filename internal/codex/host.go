@@ -28,14 +28,20 @@ import (
 // Claude and pi.
 //
 // Provisional choices for the open owner decisions of §13: the app-server is agentd's own child, not
-// the shared daemon (1); "deny" answers decline, so the turn goes on without the command (3). New and
-// resumed threads run with approvalPolicy on-request and sandbox workspace-write whatever config.toml
-// says, so a hosted session never runs a command outside the sandbox without asking the phone.
+// the shared daemon (1); "deny" answers decline, so the turn goes on without the command (3). New,
+// resumed and forked threads open with approvalPolicy on-request, sandbox workspace-write and the user
+// as approvals reviewer whatever config.toml or the parent thread says, and every turn/start repeats
+// them (sandboxPolicy is the per-turn form of sandbox, §7.5), so a hosted session never runs a command
+// outside the sandbox, nor has one approved by a reviewer agent, without asking the phone.
 
 const (
-	approvalPolicy = "on-request"
-	sandboxMode    = "workspace-write"
+	approvalPolicy  = "on-request"
+	sandboxMode     = "workspace-write"
+	approvalsByUser = "user"
 )
+
+// turnSandbox is sandboxMode as a turn/start sandboxPolicy (SandboxPolicy, tagged by "type").
+var turnSandbox = map[string]any{"type": "workspaceWrite"}
 
 // errWriterConflict is Codex's refusal to open a thread another process writes (§6.2).
 const errWriterConflict = "already has an active writer"
@@ -211,18 +217,23 @@ func (h *hosted) open(mode startMode, threadID, cwd, model string) (string, erro
 	if err := h.rpc.notify("initialized", nil); err != nil {
 		return "", err
 	}
+	// The same safety settings for all three: thread/fork takes them as resume does (§7.3), and without
+	// them a fork would run with the parent's or config.toml's sandbox (danger-full-access never asks).
+	params := map[string]any{"approvalPolicy": approvalPolicy, "approvalsReviewer": approvalsByUser, "sandbox": sandboxMode}
+	if cwd != "" {
+		params["cwd"] = cwd
+	}
 	var method string
-	params := map[string]any{}
 	switch mode {
 	case startNew:
 		method = "thread/start"
-		params = map[string]any{"cwd": cwd, "approvalPolicy": approvalPolicy, "sandbox": sandboxMode, "serviceName": "agentd"}
+		params["serviceName"] = "agentd"
 	case startResume:
 		method = "thread/resume"
-		params = map[string]any{"threadId": threadID, "cwd": cwd, "approvalPolicy": approvalPolicy, "sandbox": sandboxMode, "excludeTurns": true}
+		params["threadId"], params["excludeTurns"] = threadID, true
 	case startFork:
 		method = "thread/fork"
-		params = map[string]any{"threadId": threadID}
+		params["threadId"] = threadID
 	}
 	if model != "" && mode != startFork {
 		params["model"] = model
@@ -312,7 +323,8 @@ func (h *hosted) prompt(text string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), h.a.opts.StartTimeout)
 	defer cancel()
 	res, err := h.rpc.call(ctx, "turn/start", map[string]any{
-		"threadId": id, "input": []any{map[string]any{"type": "text", "text": text}}, "approvalPolicy": approvalPolicy,
+		"threadId": id, "input": []any{map[string]any{"type": "text", "text": text}},
+		"approvalPolicy": approvalPolicy, "approvalsReviewer": approvalsByUser, "sandboxPolicy": turnSandbox,
 	})
 	if err != nil {
 		h.mu.Lock()

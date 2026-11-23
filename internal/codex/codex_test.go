@@ -373,3 +373,75 @@ func (a *Adapter) metaPath(t *testing.T, id string) string {
 	}
 	return f.path
 }
+
+// fakeTUI puts a codex TUI process into a fake /proc: its argv, cwd and a stat line whose start time is
+// boot time (btime in the fake /proc/stat).
+func fakeTUI(t *testing.T, proc string, pid int, cwd string, args ...string) {
+	t.Helper()
+	dir := filepath.Join(proc, strconv.Itoa(pid))
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644)
+	p := strconv.Itoa(pid)
+	os.WriteFile(filepath.Join(dir, "stat"), []byte(p+" (codex) S 1 "+p+" "+p+" 0 -1 0"+strings.Repeat(" 0", 15)+"\n"), 0o644)
+	os.Remove(filepath.Join(dir, "cwd"))
+	os.Symlink(cwd, filepath.Join(dir, "cwd"))
+}
+
+// TestLivenessWithoutWriterLock: an older Codex writes its thread without the writer lock. A TUI that holds
+// no lock still keeps its thread from being resumed by a second process (S8).
+func TestLivenessWithoutWriterLock(t *testing.T) {
+	home := codexHome(t)
+	ctx := context.Background()
+	proc := t.TempDir()
+	os.WriteFile(filepath.Join(proc, "stat"), []byte("cpu 0\nbtime "+strconv.FormatInt(time.Now().Add(-30*time.Minute).Unix(), 10)+"\n"), 0o644)
+	a, _, _ := hostedAdapter(t, func(o *Options) { o.Home, o.Proc = home, procscan.Scanner{Root: proc} })
+	live := func(id string) provider.Session {
+		t.Helper()
+		s, ok, err := a.Lookup(ctx, id)
+		if !ok || err != nil {
+			t.Fatalf("lookup %s: %v", id, err)
+		}
+		return s
+	}
+
+	// "codex resume <id>" names its thread: terminal, never resumed by agentd, force or not.
+	fakeTUI(t, proc, 4001, "/work/proj", "codex", "resume", legacyID)
+	if s := live(legacyID); s.Liveness != provider.Terminal || s.PID != 4001 {
+		t.Fatalf("named: %+v", s)
+	}
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: legacyID, Force: true}); !errors.Is(err, provider.ErrSessionLive) || a.IsHosted(legacyID) {
+		t.Fatalf("forced prompt to a live thread: %v", err)
+	}
+	if s := live(paginatedID); s.Liveness != provider.Ended {
+		t.Fatalf("other directory: %+v", s)
+	}
+
+	// A bare "codex" in the directory, started after the last write: the newest thread there may be the one
+	// it resumed, so it needs force; the older ones are ended.
+	os.RemoveAll(filepath.Join(proc, "4001"))
+	fakeTUI(t, proc, 4002, "/work/proj", "codex")
+	if s := live(legacyID); s.Liveness != provider.Unknown || s.PID != 0 {
+		t.Fatalf("bare, nothing written since: %+v", s)
+	}
+	var conflict provider.ConflictError
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: legacyID}); !errors.As(err, &conflict) {
+		t.Fatalf("unknown without force: %v", err)
+	}
+	if s := live(execID); s.Liveness != provider.Ended {
+		t.Fatalf("older thread: %+v", s)
+	}
+	// Written since it started: that thread is surely its own.
+	path := a.metaPath(t, legacyID)
+	os.Chtimes(path, time.Now(), time.Now())
+	if s := live(legacyID); s.Liveness != provider.Terminal || s.PID != 4002 {
+		t.Fatalf("bare, written since: %+v", s)
+	}
+
+	// A TUI that holds a writer lock (a current Codex) tells which thread it writes: the others are ended.
+	os.RemoveAll(filepath.Join(proc, "4002"))
+	fakeTUI(t, proc, os.Getpid(), "/work/proj", "codex")
+	holdLock(t, home, subagentID)
+	if s := live(legacyID); s.Liveness != provider.Ended {
+		t.Fatalf("lock-holding TUI: %+v", s)
+	}
+}
