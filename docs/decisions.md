@@ -378,3 +378,32 @@ reference (no code copied). Research per tool: `docs/protocols/{codex,opencode,h
   the shared service, and the test binary as the private `serve --stdio`). Rejected: a fake that skips Basic auth or
   the lease on stdin (the server choice would go untested).
 - **Not verified**: anything against a real opencode. See the "Unknown / unverified" list in `opencode.md`.
+
+### Hermes Agent (2026-11-23): experimental, untested against the real tool
+
+`internal/hermes`, details in `docs/protocols/hermes.md` "Implementation". Choices made inside the owner decision:
+- **Visibility**: registered only when `hermes` is on PATH or its profile directory exists (`$HERMES_HOME`, else
+  `~/.hermes`); otherwise `hermes` is a planned name (501) and nothing else changes (on this machine: neither exists).
+  `--hermes-bin`, `--hermes-home`, `--hermes-start-gateway` flags. Sessions and `/info` carry `experimental: true`.
+- **`--session-providers`** default is now `claude,pi,codex,opencode,hermes`, filtered at start to what this machine
+  serves as before; a list set by flag or environment still stops `agentd serve` on a planned or unknown name.
+- **Provisional answers to the owner questions of `hermes.md` §8 (owner to confirm)**:
+  (1) **Path A**, the gateway WebSocket, listing, following and hosting in one; rejected: ACP (blind to terminal
+  sessions), SQLite reads (a dependency, an internal schema). (2) **WebSocket client in-tree** on the stdlib (`ws.go`,
+  about 290 lines, tested against the RFC 6455 examples); rejected: a dependency. Tickets come from the control socket
+  (no Python started), the CLI `hermes gateway attach --json` only when a socket was there and failed. (3) **agentd
+  never starts a gateway** unless `--hermes-start-gateway` (a new prompt then runs `attach --start`; it may start the
+  owner's messaging bots); listing never starts one. (4) **No prompting, approving or interrupting through the gateway
+  of a session another client holds** (`terminal`): it would not fork it, but it writes into the owner's live session,
+  so it stays tmux-only between turns as for Claude (S8), until the owner decides otherwise. (5) **No new `drive`
+  value**: hosted is "agentd is attached". (6) **Source `cli`** for agentd's sessions, so the owner's pickers list them
+  and `hermes --resume` can continue them; rejected: `tool` (hidden from pickers, and from the stored listing agentd
+  reads back after a restart).
+- **"Always allow" means `session`**, never `always` (a permanent allowlist entry in `config.yaml` agentd would write
+  for the owner). Hermes denies a prompt itself after its own timeout (300 s by default), which then closes the phone's
+  card; `--approval-timeout` only applies when it is shorter.
+- **Fork**: 501, the branch mutation's wire shape is not documented.
+- **Tests**: fixtures from the docs (`testdata/hermes/README.md`) and `internal/testutil/fakehermes` (in-process control
+  socket and gateway with its own WebSocket framing; the test binary as `hermes gateway attach`). Its strict mode
+  refuses prompts and answers from an unattached connection, the stricter reading of `hermes.md` §7.3.
+- **Not verified**: anything against a real Hermes. See "Unknown / unverified" (§7) in `hermes.md`.
