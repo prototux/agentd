@@ -459,3 +459,9 @@ regression tests (fakes changed where they shared the wrong reading). Still unte
   3 s is now refused with 409, and the listing is read again after an interrupt.
 - **App** (remote-agents): Codex slash commands are offered only when the text is typed into a Codex TUI (`drive`
   tmux) or on even-terminal; agentd's own `codex app-server` passes `/compact` to the model as text.
+
+### Owner confirmation (2026-11-23)
+
+The provisional answers above (Codex §13, opencode §9, Hermes §8) are confirmed as owner decisions, including
+Codex `deny` → `decline` (the command is skipped, the turn goes on). To revisit once a real install shows how the
+tools behave. Shipped as v1.0.0-rc.2.
