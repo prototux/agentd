@@ -1,5 +1,5 @@
-// Package provider defines what agentd needs from each coding agent (Claude Code, pi, later Codex,
-// opencode, Hermes) and the registry that maps the API's provider names onto adapters.
+// Package provider defines what agentd needs from each coding agent (Claude Code, pi, Codex
+// (experimental), later opencode, Hermes) and the registry that maps the API's provider names onto adapters.
 package provider
 
 import (
@@ -58,6 +58,9 @@ type Session struct {
 	PID int
 	// Path of the transcript file.
 	Path string
+	// Experimental marks a session of an adapter written from documentation only, never run against
+	// the real agent (Codex, opencode, Hermes: owner decision 2026-11-23).
+	Experimental bool
 }
 
 // HistoryEntry is one /sessions/:id/history item.
@@ -136,6 +139,8 @@ type Adapter interface {
 type Info struct {
 	Email, Organization, SubscriptionType string
 	Model, Version                        string
+	// Experimental: see Session.Experimental.
+	Experimental bool
 }
 
 var (

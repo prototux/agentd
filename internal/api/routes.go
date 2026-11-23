@@ -32,12 +32,15 @@ type sessionJSON struct {
 	Liveness   string `json:"liveness"`
 	Drive      string `json:"drive"`
 	CanApprove bool   `json:"canApprove"`
+	// Experimental (agentd extension) marks a provider adapter never run against the real agent.
+	Experimental bool `json:"experimental,omitempty"`
 }
 
 func toJSON(s provider.Session) sessionJSON {
 	return sessionJSON{
 		ID: s.ID, Title: s.Title, Timestamp: timestamp(s.Updated), Cwd: s.Cwd, Provider: s.Provider,
 		Status: s.Status, Liveness: string(s.Liveness), Drive: s.Drive.Prompt, CanApprove: s.Drive.CanApprove,
+		Experimental: s.Experimental,
 	}
 }
 
@@ -130,14 +133,18 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 			account[k] = v
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"account":  account,
 		"model":    cmp.Or(info.Model, "Unknown"),
 		"version":  cmp.Or(info.Version, "Unknown"),
 		"provider": a.Name(),
 		"extra":    map[string]string{"expose": s.Expose},
 		"server":   map[string]string{"name": "agentd", "version": s.Version},
-	})
+	}
+	if info.Experimental {
+		resp["experimental"] = true // agentd extension, as on sessions
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {

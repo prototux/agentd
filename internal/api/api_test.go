@@ -181,6 +181,9 @@ func TestSessions(t *testing.T) {
 			t.Errorf("%s = %v, want %v", k, first[k], v)
 		}
 	}
+	if _, ok := first["experimental"]; ok {
+		t.Errorf("experimental on a Claude session: %v", first)
+	}
 	_, body = do(t, ts, "GET", "/api/sessions?limit=1&provider=claude-sync", "", true)
 	if !strings.Contains(body, `"id":"live"`) || strings.Count(body, `"id"`) != 1 {
 		t.Fatalf("limit+alias: %s", body)
@@ -268,6 +271,30 @@ func TestInfoAndMisc(t *testing.T) {
 	_, body = do(t, ts, "GET", "/api/metrics", "", true)
 	if !strings.Contains(body, `"codex":{"subscribedSessions":[]}`) {
 		t.Fatalf("metrics: %s", body)
+	}
+}
+
+// experimental is an adapter written from documentation only (Codex): its sessions and /info say so.
+type experimental struct{ *fake }
+
+func (e experimental) Info(ctx context.Context) provider.Info {
+	i := e.fake.Info(ctx)
+	i.Experimental = true
+	return i
+}
+
+func TestExperimentalProvider(t *testing.T) {
+	ts, _ := server(t, func(s *Server) {
+		s.Registry.Register(experimental{&fake{name: "codex", sessions: []provider.Session{{ID: "c1", Provider: "codex", Title: "Codex one",
+			Cwd: "/w", Updated: now, Status: "idle", Liveness: provider.Ended, Drive: provider.Drive{Prompt: provider.DriveNone}, Experimental: true}}}})
+	})
+	_, body := do(t, ts, "GET", "/api/sessions?provider=codex", "", true)
+	if !strings.Contains(body, `"id":"c1"`) || !strings.Contains(body, `"experimental":true`) {
+		t.Fatalf("sessions: %s", body)
+	}
+	_, body = do(t, ts, "GET", "/api/info?provider=codex", "", true)
+	if !strings.Contains(body, `"experimental":true`) || !strings.Contains(body, `"provider":"codex"`) {
+		t.Fatalf("info: %s", body)
 	}
 }
 

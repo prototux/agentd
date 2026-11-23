@@ -159,6 +159,12 @@ func statDev(path string) (uint64, bool) {
 // SendText types text into a pane and presses Enter. One line goes as literal keys (verified with
 // Claude Code); several lines go as a bracketed paste, so their newlines do not submit early.
 func (t *Tmux) SendText(p Pane, text string) error {
+	return t.SendTextWait(p, text, 50*time.Millisecond)
+}
+
+// SendTextWait is SendText with the pause before Enter given: Codex's TUI takes an Enter that follows
+// fast typing within 120 ms as a newline (paste-burst detection), so it needs a longer one.
+func (t *Tmux) SendTextWait(p Pane, text string, pause time.Duration) error {
 	text = strings.TrimRight(text, "\r\n")
 	if strings.TrimSpace(text) == "" {
 		return errors.New("empty prompt")
@@ -180,7 +186,7 @@ func (t *Tmux) SendText(p Pane, text string) error {
 		return err
 	}
 	// Enter as its own key press: sent with the text, the TUI can take it as part of a paste.
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(pause)
 	_, err := t.run(nil, "send-keys", "-t", p.ID, "Enter")
 	return err
 }
