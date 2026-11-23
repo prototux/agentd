@@ -351,3 +351,30 @@ reference (no code copied). Research per tool: `docs/protocols/{codex,opencode,h
   a real `flock` read back from the real `/proc/locks`. Rejected: a fake that skips the lock (the liveness rule would
   go untested).
 - **Not verified**: anything against a real Codex. See the "Unknown / unverified" list in `codex.md`.
+
+### opencode (2026-11-23): experimental, untested against the real tool
+
+`internal/opencode`, details in `docs/protocols/opencode.md` "Implementation". Choices made inside the owner decision:
+- **Visibility**: registered only when `opencode` is on PATH or its data directory exists; otherwise `opencode` is a
+  planned name (501, as Codex where absent) and nothing else changes (on this machine: neither exists).
+  `--opencode-bin`, `--opencode-data`, `--opencode-state` flags. Sessions and `/info` carry `experimental: true`.
+- **`--session-providers`** default is now `claude,pi,codex,opencode`, filtered at start to what this machine serves as
+  before; a list set by flag or environment still stops `agentd serve` on a planned or unknown name.
+- **Through the server only**: opencode keeps sessions in SQLite behind one HTTP server per user, and its TUIs are
+  clients of it, so agentd lists, follows and drives sessions through that server's API (no database reads, no new
+  dependency). Rejected: reading `opencode.db` (needs a SQLite dependency; its schema is internal).
+- **Provisional answers to the open questions of `opencode.md` §9 (owner to confirm)**: (1) the user's shared service
+  when `service.json` names a live V2 server (agentd reads its 0600 password file), else agentd's own
+  `opencode serve --stdio --port 0`, started for a prompt only (not for listing) and ended when idle; rejected:
+  `opencode service start` (a long-lived service agentd would leave behind) and listing via a server started just for
+  that. (2) No new liveness or drive value: a session on a server agentd uses is `hosted`/`hosted`. (3) V2 only.
+  (4) The experimental durable log, with a fallback to the message list when it is gone.
+- **S8**: a session another opencode server runs (named by a `--standalone` client, or by a client of another server)
+  is `terminal` and is never prompted, resumed or forked through agentd's server, force or not (tmux between turns
+  only); while any other opencode server runs, every other session is `unknown` and needs `force`. Approvals and
+  questions are rejected after `--approval-timeout` with the timeout text as the model's feedback; a TUI's earlier
+  answer closes the phone's card.
+- **Tests**: fixtures from the docs (`testdata/opencode/README.md`) and `internal/testutil/fakeopencode` (in-process as
+  the shared service, and the test binary as the private `serve --stdio`). Rejected: a fake that skips Basic auth or
+  the lease on stdin (the server choice would go untested).
+- **Not verified**: anything against a real opencode. See the "Unknown / unverified" list in `opencode.md`.
