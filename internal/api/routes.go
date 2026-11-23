@@ -139,7 +139,8 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 		"version":  cmp.Or(info.Version, "Unknown"),
 		"provider": a.Name(),
 		"extra":    map[string]string{"expose": s.Expose},
-		"server":   map[string]string{"name": "agentd", "version": s.Version},
+		// providers is an agentd extension: what this server knows and runs, for a client's picker.
+		"server": map[string]any{"name": "agentd", "version": s.Version, "providers": s.Registry.Providers()},
 	}
 	if info.Experimental {
 		resp["experimental"] = true // agentd extension, as on sessions

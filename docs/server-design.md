@@ -14,7 +14,7 @@ Owner decisions: `docs/decisions.md` (S1-S5). Protocol reference (the compatibil
   extensions: `liveness`/`drive`/`canApprove` on sessions, `drive`/`force`/`fork` on `/prompt`, `toolUseId` on
   `/permission-response` and `/question-response` (409 `request_not_pending` when it names no pending request
   or several are pending without it) and on `permission_result`/`question_answer`, decision `expired`,
-  `server` in `/info`, and `/sessions` `limit` capped at 500.
+  `server` in `/info` (with `server.providers`, what this server knows and runs), and `/sessions` `limit` capped at 500.
 - **Same token, same port**: token from `~/.even-terminal/config.json` (`token`), env `BRIDGE_TOKEN` wins;
   port `config.port` or 3456. Never print the token in logs; redact `?token=` in logged URLs.
 - **Never break the owner's running sessions**: never resume, write to, or signal a session that is live in a

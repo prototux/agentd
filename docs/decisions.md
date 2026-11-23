@@ -407,3 +407,15 @@ reference (no code copied). Research per tool: `docs/protocols/{codex,opencode,h
   socket and gateway with its own WebSocket framing; the test binary as `hermes gateway attach`). Its strict mode
   refuses prompts and answers from an unattached connection, the stricter reading of `hermes.md` §7.3.
 - **Not verified**: anything against a real Hermes. See "Unknown / unverified" (§7) in `hermes.md`.
+
+### `/info` lists the providers (2026-11-23)
+
+So the app can offer only what this server runs: `/info` `server.providers` is
+`[{name, label, installed, experimental, canFollow, canHost, canDriveTerminal, canApprove}]`, additive inside the
+existing `server` object. It lists every canonical name the registry accepts (aliases such as `claude-sync` left out):
+the known five in the order claude, pi, codex, opencode, hermes, with `installed: false` for a planned name. `installed` means "registered": claude and pi are always registered, so
+they always say `true`, even where their binary is missing (as before, a prompt then fails). The
+labels and capabilities are a static table (`provider.Known`), not asked of each adapter, so a provider that is not
+installed is still described and `/info` starts no process. The capabilities say what an adapter supports at all; a
+session's `drive` still says what it can do right now. Rejected: an optional interface on each adapter (adapters
+that are not installed are never constructed, so they could not answer).

@@ -263,7 +263,11 @@ func TestMessagesAndHistory(t *testing.T) {
 
 func TestInfoAndMisc(t *testing.T) {
 	ts, _ := server(t)
-	expect(t, ts, "GET", "/api/info", "", 200, `{"account":{"email":"user@example.org"},"extra":{"expose":"off"},"model":"claude-x","provider":"claude","server":{"name":"agentd","version":"test"},"version":"2.1.280"}`)
+	expect(t, ts, "GET", "/api/info", "", 200, `{"account":{"email":"user@example.org"},"extra":{"expose":"off"},"model":"claude-x","provider":"claude","server":{"name":"agentd","providers":[`+
+		`{"name":"claude","label":"Claude Code","installed":true,"experimental":false,"canFollow":true,"canHost":true,"canDriveTerminal":true,"canApprove":true},`+
+		`{"name":"pi","label":"pi","installed":true,"experimental":false,"canFollow":true,"canHost":true,"canDriveTerminal":true,"canApprove":true},`+
+		`{"name":"codex","label":"Codex","installed":false,"experimental":true,"canFollow":true,"canHost":true,"canDriveTerminal":true,"canApprove":true}],`+
+		`"version":"test"},"version":"2.1.280"}`)
 	_, body := do(t, ts, "GET", "/api/update-check", "", true)
 	if !strings.Contains(body, `"currentVersion":"test"`) || !strings.Contains(body, `"updateAvailable":null`) {
 		t.Fatalf("update-check: %s", body)
@@ -295,6 +299,11 @@ func TestExperimentalProvider(t *testing.T) {
 	_, body = do(t, ts, "GET", "/api/info?provider=codex", "", true)
 	if !strings.Contains(body, `"experimental":true`) || !strings.Contains(body, `"provider":"codex"`) {
 		t.Fatalf("info: %s", body)
+	}
+	// Served now: server.providers says so, whichever provider /info was asked about.
+	_, body = do(t, ts, "GET", "/api/info", "", true)
+	if !strings.Contains(body, `{"name":"codex","label":"Codex","installed":true,"experimental":true,`) {
+		t.Fatalf("info providers: %s", body)
 	}
 }
 
