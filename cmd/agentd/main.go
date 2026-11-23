@@ -26,6 +26,7 @@ import (
 	"github.com/prototux/agentd/internal/api"
 	"github.com/prototux/agentd/internal/approval"
 	"github.com/prototux/agentd/internal/claude"
+	"github.com/prototux/agentd/internal/codex"
 	"github.com/prototux/agentd/internal/config"
 	"github.com/prototux/agentd/internal/hooks"
 	"github.com/prototux/agentd/internal/hub"
@@ -163,11 +164,29 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	reg = provider.NewRegistry()
 	reg.Register(ca, "claude-sync")
 	reg.Register(pa)
-	reg.Plan("codex") // accepted by the API, not served yet; opencode and hermes register here later
-	listed, err := servedProviders(reg, s.SessionProviders)
+	// Codex is EXPERIMENTAL (written from its docs, never run against it) and served only where it is
+	// installed or has a data directory; elsewhere the name stays accepted and answers 501, as before.
+	var cx *codex.Adapter
+	if codex.Available(s.CodexBin, s.CodexHome) {
+		cx = codex.New(codex.Options{
+			Home: s.CodexHome, Bin: s.CodexBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
+			Version: version, Sink: h, Broker: broker, Tmux: tmux, Log: log,
+		})
+		reg.Register(cx)
+		log.Info("codex adapter on (experimental, untested against the real tool)")
+	} else {
+		reg.Plan("codex")
+	}
+	closeAdapters := func(grace time.Duration) {
+		ca.Close(grace)
+		pa.Close(grace)
+		if cx != nil {
+			cx.Close(grace)
+		}
+	}
+	listed, err := servedProviders(reg, s.SessionProviders, s.SessionProvidersDefault)
 	if err != nil {
-		ca.Close(time.Second)
-		pa.Close(time.Second)
+		closeAdapters(time.Second)
 		h.Close()
 		return nil, fmt.Errorf("--session-providers: %w", err)
 	}
@@ -180,18 +199,23 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	mux.Handle(hooks.Path, receiver) // loopback + secret, outside the token-checked API
 	mux.Handle("/", srv.Handler())
 	return &stack{handler: mux, close: func() {
-		ca.Close(5 * time.Second)
-		pa.Close(5 * time.Second)
+		closeAdapters(5 * time.Second)
 		h.Close()
 	}}, nil
 }
 
-// servedProviders checks the providers the unfiltered /sessions lists: each must be served now (a
-// planned one such as codex is refused) and is named canonically (claude-sync becomes claude).
-func servedProviders(reg *provider.Registry, names []string) ([]string, error) {
+// servedProviders checks the providers the unfiltered /sessions lists: each must be served now and is
+// named canonically (claude-sync becomes claude). A name the API accepts but this machine does not
+// serve (codex where it is not installed) is left out of the default list and refused when set
+// explicitly; an unknown name is always refused.
+func servedProviders(reg *provider.Registry, names []string, isDefault bool) ([]string, error) {
 	var out []string
 	for _, n := range names {
 		a, err := reg.Get(n)
+		var unsupported provider.UnsupportedError
+		if isDefault && errors.As(err, &unsupported) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -84,11 +84,13 @@ type Settings struct {
 	Cwd             string
 	ClaudeHome      string // empty: ~/.claude
 	PiDir           string // empty: ~/.pi/agent
+	CodexHome       string // empty: $CODEX_HOME or ~/.codex
 	Verbose         bool
 
 	// Driving.
 	ClaudeBin      string        // claude executable for hosted sessions
 	PiBin          string        // pi executable for hosted sessions
+	CodexBin       string        // codex executable for hosted sessions (experimental adapter)
 	HostedIdle     time.Duration // a hosted process idle this long is ended (0: never)
 	HookWait       time.Duration // how long a terminal permission request waits for the phone
 	HookSecretFile string        // shared secret of the hook relay
@@ -100,10 +102,14 @@ type Settings struct {
 
 	// SessionProviders are the providers GET /sessions lists without ?provider= (S6).
 	SessionProviders []string
+	// SessionProvidersDefault: SessionProviders is the default list, not set by flag or environment, so
+	// a provider not installed here is left out instead of being an error.
+	SessionProvidersDefault bool
 }
 
-// DefaultSessionProviders is the unfiltered /sessions list: Claude Code and pi merged.
-const DefaultSessionProviders = "claude,pi"
+// DefaultSessionProviders is the unfiltered /sessions list: Claude Code, pi and Codex merged (Codex only
+// where it is installed).
+const DefaultSessionProviders = "claude,pi,codex"
 
 // DefaultHookSecretFile is where the hook relay's secret lives.
 func DefaultHookSecretFile() string {
@@ -147,9 +153,11 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		name      = fs.String("name", "", "display name in the pairing URL")
 		claude    = fs.String("claude-home", "", "Claude Code directory (default ~/.claude)")
 		pi        = fs.String("pi-dir", "", "pi agent directory (default ~/.pi/agent)")
+		codexHome = fs.String("codex-home", "", "Codex directory (default $CODEX_HOME or ~/.codex; experimental adapter)")
 		verbose   = fs.Bool("v", false, "log every request")
 		claudeBin = fs.String("claude-bin", "claude", "claude executable for hosted sessions")
 		piBin     = fs.String("pi-bin", "pi", "pi executable for hosted sessions")
+		codexBin  = fs.String("codex-bin", "codex", "codex executable for hosted sessions (experimental adapter)")
 		idle      = fs.Duration("hosted-idle", 30*time.Minute, "end a hosted process after this long idle (0: never)")
 		hookWait  = fs.Duration("hook-wait", 120*time.Second, "how long a terminal permission request waits for the phone")
 		secret    = fs.String("hook-secret", DefaultHookSecretFile(), "hook relay secret file (created if missing)")
@@ -175,16 +183,18 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 	s := Settings{
 		ConfigPath: *cfgPath, AllowCORS: *cors || getenv("EVEN_ALLOW_CORS") == "1",
 		Name: firstNonEmpty(*name, et.Name), DefaultProvider: firstNonEmpty(et.Provider, "claude"),
-		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, Verbose: *verbose,
-		ClaudeBin: *claudeBin, PiBin: *piBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
+		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, CodexHome: *codexHome, Verbose: *verbose,
+		ClaudeBin: *claudeBin, PiBin: *piBin, CodexBin: *codexBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
 		ApprovalTimeout: *approve, PiExtension: DefaultPiExtension(),
 	}
 	if s.HostedIdle < 0 || s.HookWait <= 0 || s.ApprovalTimeout < 0 {
 		return Settings{}, errors.New("--hosted-idle and --approval-timeout must be >= 0 and --hook-wait > 0")
 	}
 	providers := *listed
+	s.SessionProvidersDefault = !set["session-providers"]
 	if !set["session-providers"] && getenv("AGENTD_SESSION_PROVIDERS") != "" {
 		providers = getenv("AGENTD_SESSION_PROVIDERS")
+		s.SessionProvidersDefault = false
 	}
 	if s.SessionProviders, err = splitList(providers); err != nil {
 		return Settings{}, fmt.Errorf("--session-providers: %w", err)

@@ -105,16 +105,17 @@ func TestPairingURL(t *testing.T) {
 func TestSessionProvidersAndApprovalTimeout(t *testing.T) {
 	p := writeConfig(t, `{"version":1,"token":"`+tok+`"}`)
 	s, err := Parse([]string{"--config", p}, env(nil), io.Discard)
-	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude", "pi"}) || s.ApprovalTimeout.Minutes() != 30 {
-		t.Fatalf("defaults: %v %v %v", s.SessionProviders, s.ApprovalTimeout, err)
+	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude", "pi", "codex"}) || !s.SessionProvidersDefault ||
+		s.ApprovalTimeout.Minutes() != 30 || s.CodexBin != "codex" {
+		t.Fatalf("defaults: %v %v %v %v", s.SessionProviders, s.SessionProvidersDefault, s.ApprovalTimeout, err)
 	}
 	s, err = Parse([]string{"--config", p}, env(map[string]string{"AGENTD_SESSION_PROVIDERS": " pi , claude"}), io.Discard)
-	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"pi", "claude"}) {
+	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"pi", "claude"}) || s.SessionProvidersDefault {
 		t.Fatalf("env: %v %v", s.SessionProviders, err)
 	}
 	s, err = Parse([]string{"--config", p, "--session-providers", "claude", "--approval-timeout", "0"},
 		env(map[string]string{"AGENTD_SESSION_PROVIDERS": "pi"}), io.Discard)
-	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude"}) || s.ApprovalTimeout != 0 {
+	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude"}) || s.SessionProvidersDefault || s.ApprovalTimeout != 0 {
 		t.Fatalf("flag over env: %v %v %v", s.SessionProviders, s.ApprovalTimeout, err)
 	}
 	for _, bad := range [][]string{{"--session-providers", " , "}, {"--session-providers", "pi,pi"}, {"--approval-timeout", "-1s"}} {

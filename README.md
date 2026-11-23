@@ -31,7 +31,13 @@ live in a terminal is never hosted, force or not: 409 `session_live`). `/session
 `canApprove`.
 
 `GET /api/sessions` without `?provider=` merges the providers of `--session-providers` (comma list, default
-`claude,pi`; env `AGENTD_SESSION_PROVIDERS`); `?provider=` still picks any one.
+`claude,pi,codex`, where a provider not installed here is left out; env `AGENTD_SESSION_PROVIDERS`, in which every
+name must be served); `?provider=` still picks any one.
+
+**Codex (experimental, untested against the real tool)**: written from Codex's documentation and source only
+(`docs/protocols/codex.md`, "Implementation"); Codex was never run against it. It is on only when `codex` is on
+PATH (`--codex-bin`) or `~/.codex` exists (`--codex-home`, `$CODEX_HOME`); elsewhere `provider=codex` answers 501 as
+before. Its sessions and its `/info` carry `"experimental": true`.
 
 Hosted sessions: a permission request or question the phone leaves unanswered for `--approval-timeout` (default
 `30m`, `0` = never) is denied (Claude Code gets a deny saying the phone did not answer; pi's confirm gets
