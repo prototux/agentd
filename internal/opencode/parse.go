@@ -30,6 +30,7 @@ type Parser struct {
 	hasCost  bool
 	in, out  int64
 	tools    map[string]*toolCall
+	queued   map[string]string // inbox id -> text of a prompt queued behind the running turn
 }
 
 type toolCall struct {
@@ -38,17 +39,22 @@ type toolCall struct {
 	started bool
 }
 
-func NewParser(id string) *Parser { return &Parser{SessionID: id, tools: map[string]*toolCall{}} }
+func NewParser(id string) *Parser {
+	return &Parser{SessionID: id, tools: map[string]*toolCall{}, queued: map[string]string{}}
+}
 
 func (p *Parser) InTurn() bool { return p.inTurn }
 
 // logData holds the data fields agentd reads, for every durable event type.
 type logData struct {
-	Item *struct {
+	InboxID  string `json:"inboxID"`
+	Delivery string `json:"delivery"` // session.inbox.delivery.changed
+	Item     *struct {
 		Type    string `json:"type"`
 		Payload struct {
 			Text string `json:"text"`
 		} `json:"payload"`
+		Delivery string `json:"delivery"` // steer or queue
 	} `json:"item"`
 	Text    string          `json:"text"`
 	ID      string          `json:"id"`
@@ -75,16 +81,25 @@ func (p *Parser) Feed(e envelope) []event.Message {
 		if d.Item == nil || d.Item.Type != "user" || strings.TrimSpace(d.Item.Payload.Text) == "" {
 			return nil
 		}
-		prompt := event.UserPrompt{Text: d.Item.Payload.Text}
-		if p.inTurn && p.prompted { // steered into the running turn
-			return []event.Message{prompt}
+		if p.inTurn && d.Item.Delivery == "queue" && d.InboxID != "" {
+			// Queued behind the running turn (Ctrl+X Enter in the TUI): shown when it is delivered,
+			// never if it is cancelled first.
+			p.queued[d.InboxID] = d.Item.Payload.Text
+			return nil
 		}
-		var msgs []event.Message
-		if !p.inTurn {
-			msgs = p.openTurn(e.Created)
+		return p.admit(d.Item.Payload.Text, e.Created)
+	case "session.inbox.delivered":
+		if text, ok := p.queued[d.InboxID]; ok {
+			delete(p.queued, d.InboxID)
+			return p.admit(text, e.Created)
 		}
-		p.prompted = true
-		return append([]event.Message{prompt}, msgs...)
+	case "session.inbox.cancelled":
+		delete(p.queued, d.InboxID)
+	case "session.inbox.delivery.changed":
+		if text, ok := p.queued[d.InboxID]; ok && d.Delivery == "steer" && p.inTurn {
+			delete(p.queued, d.InboxID)
+			return p.admit(text, e.Created) // now steers the running turn
+		}
 	case "session.execution.started":
 		if p.inTurn {
 			return nil
@@ -286,6 +301,21 @@ func errorText(raw json.RawMessage) string {
 	return ""
 }
 
+// admit shows a prompt that reached the session: it steers the running turn when that has its prompt
+// already, else it is the prompt of the turn (opened here when none runs yet).
+func (p *Parser) admit(text string, at int64) []event.Message {
+	prompt := event.UserPrompt{Text: text}
+	if p.inTurn && p.prompted {
+		return []event.Message{prompt}
+	}
+	var msgs []event.Message
+	if !p.inTurn {
+		msgs = p.openTurn(at)
+	}
+	p.prompted = true
+	return append([]event.Message{prompt}, msgs...)
+}
+
 func (p *Parser) openTurn(at int64) []event.Message {
 	p.inTurn, p.prompted, p.textOpen, p.lastText = true, false, false, ""
 	p.started, p.cost, p.hasCost, p.in, p.out = at, 0, false, 0, 0
@@ -341,8 +371,9 @@ type follower struct {
 	a          *Adapter
 	id         string
 	parser     *Parser
-	seq        int64 // last durable sequence number seen
-	unnumbered int   // events seen without a sequence number (counted from the start of the log)
+	seq        int64 // last durable sequence number seen, when hasSeq
+	hasSeq     bool
+	unnumbered int // events seen without a sequence number (counted from the start of the log)
 	fallback   bool
 	seen       map[string]bool // fallback: message ids shown
 	reconciled time.Time
@@ -378,7 +409,11 @@ func (f *follower) Poll(ctx context.Context) ([]event.Message, error) {
 func (f *follower) pollLog(ctx context.Context, srv *server) ([]event.Message, error) {
 	ctx, cancel := context.WithTimeout(ctx, logWait)
 	defer cancel()
-	q := url.Values{"after": {strconv.FormatInt(f.seq, 10)}, "follow": {"false"}}
+	// after is exclusive and numbers start at 0, so the first read sends none (after=-1 is not valid).
+	q := url.Values{"follow": {"false"}}
+	if f.hasSeq {
+		q.Set("after", strconv.FormatInt(f.seq, 10))
+	}
 	body, err := srv.stream(ctx, "/api/experimental/session/"+url.PathEscape(f.id)+"/log", q)
 	if err != nil {
 		return nil, err
@@ -394,11 +429,11 @@ func (f *follower) pollLog(ctx context.Context, srv *server) ([]event.Message, e
 		if e.Type == "log.synced" {
 			return false
 		}
-		if s := e.seq(); s > 0 {
-			if s <= f.seq {
+		if s, ok := e.seq(); ok {
+			if f.hasSeq && s <= f.seq {
 				return true
 			}
-			f.seq = s
+			f.seq, f.hasSeq = s, true
 		} else { // no sequence number: the server replays from the start each time
 			n++
 			if n <= f.unnumbered {

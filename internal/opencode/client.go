@@ -239,12 +239,13 @@ func decodeFrame(f sseFrame) (envelope, bool) {
 	return e, true
 }
 
-// seq is the event's durable sequence number, 0 when it has none.
-func (e envelope) seq() int64 {
+// seq is the event's durable sequence number; ok is false when it has none. Numbers start at 0 (an
+// aggregate's first event, opencode packages/core/src/bus.ts: latest+1 from -1).
+func (e envelope) seq() (int64, bool) {
 	if e.Durable != nil {
-		return e.Durable.Seq
+		return e.Durable.Seq, true
 	}
-	return 0
+	return 0, false
 }
 
 // --- API shapes (§3, §6, §7; from the OpenAPI document, not captured) ---

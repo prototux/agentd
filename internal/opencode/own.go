@@ -25,7 +25,9 @@ import (
 // the same database as every other opencode, so the user's sessions are listed while it runs. It is
 // started only for a prompt (never just to list sessions) and ended after the hosted idle timeout once
 // it runs nothing and nothing waits for the phone. When the shared service comes up, new sessions go
-// there and the own server keeps only those it created or drove.
+// there; the own server's sessions are "unknown" while both run (a TUI of the shared service may open
+// them too), and the own server ends as soon as it runs nothing and nothing waits for the phone, so
+// that everything is served from the shared service.
 
 // notInstalled is a 501: the API knows opencode, this machine cannot run it.
 type notInstalled string
@@ -240,14 +242,15 @@ func (o *ownServer) ended() {
 	}
 }
 
-// idleLoop ends the server after IdleTimeout without use, once it runs nothing and nothing waits for
-// the phone (0: never).
+// idleLoop ends the server once it runs nothing and nothing waits for the phone: after IdleTimeout
+// without use (0: never), or at once when the shared service is up (a hand-over).
 func (o *ownServer) idleLoop() {
 	d := o.a.opts.IdleTimeout
-	if d <= 0 {
-		return
+	every := time.Second
+	if d > 0 {
+		every = min(max(d/4, 50*time.Millisecond), every)
 	}
-	tick := time.NewTicker(min(max(d/4, 50*time.Millisecond), time.Minute))
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -256,7 +259,14 @@ func (o *ownServer) idleLoop() {
 		case <-tick.C:
 		}
 		o.mu.Lock()
-		idle := time.Since(o.lastUse) >= d
+		idle := d > 0 && time.Since(o.lastUse) >= d
+		o.mu.Unlock()
+		if !idle {
+			ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+			idle = o.a.shared(ctx) != nil // handed over: the shared service serves these sessions now
+			cancel()
+		}
+		o.mu.Lock()
 		srv, sessions := o.srv, make([]string, 0, len(o.sessions))
 		for id := range o.sessions {
 			sessions = append(sessions, id)

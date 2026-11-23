@@ -413,8 +413,16 @@ func TestDecodeFrame(t *testing.T) {
 		t.Fatalf("%v %v", got, err)
 	}
 	e, ok := decodeFrame(sseFrame{id: "7", event: "session.text.ended", data: []byte(`{"text":"x"}`)})
-	if !ok || e.Type != "session.text.ended" || e.seq() != 7 {
+	if s, numbered := e.seq(); !ok || e.Type != "session.text.ended" || s != 7 || !numbered {
 		t.Fatalf("payload-only frame: %+v", e)
+	}
+	// An aggregate's first event is seq 0 (bus.ts), which is a sequence number, not "none".
+	e, ok = decodeFrame(sseFrame{id: "0", event: "session.created", data: []byte(`{"sessionID":"ses_1"}`)})
+	if s, numbered := e.seq(); !ok || s != 0 || !numbered {
+		t.Fatalf("seq 0: %+v", e)
+	}
+	if _, numbered := (envelope{Type: "x"}).seq(); numbered {
+		t.Fatal("an event without durable is numbered")
 	}
 	e, ok = decodeFrame(sseFrame{event: "log.synced", data: []byte(`{"aggregateID":"ses_1","seq":9}`)})
 	if !ok || e.Type != "log.synced" || *e.Seq != 9 {
@@ -458,5 +466,72 @@ func TestApprovalFixtures(t *testing.T) {
 	}
 	if v := fmt.Sprint(fieldValue(fields["Which extras?"], "Milk, Sugar")); v != "[Milk Sugar]" {
 		t.Fatalf("%v", v)
+	}
+}
+
+// TestFollowFromSeqZero: an aggregate's first durable event has seq 0 and after= is exclusive, so the first
+// read must not send after=0 (that event would be lost).
+func TestFollowFromSeqZero(t *testing.T) {
+	for _, payloadOnly := range []bool{false, true} {
+		t.Run(fmt.Sprint("payloadOnly=", payloadOnly), func(t *testing.T) {
+			e := newEnv(t)
+			e.fake.PayloadOnlyLog = payloadOnly
+			now := time.Now().UnixMilli()
+			ev := func(typ string, data any) json.RawMessage {
+				b, _ := json.Marshal(map[string]any{"type": typ, "data": data})
+				return b
+			}
+			e.fake.AddSession(map[string]any{"id": fixtureID, "title": "t", "location": map[string]any{"directory": "/w"},
+				"time": map[string]any{"created": now, "updated": now}}, []json.RawMessage{
+				ev("session.inbox.enqueued", map[string]any{"sessionID": fixtureID, "inboxID": "msg_1",
+					"item": map[string]any{"type": "user", "payload": map[string]any{"text": "first"}, "delivery": "steer"}}),
+				ev("session.execution.started", map[string]any{}),
+				ev("session.text.ended", map[string]any{"text": "ok"}),
+				ev("session.execution.succeeded", map[string]any{}),
+			}, nil)
+			msgs := until(t, e.h, fixtureID, is[event.Result], 1)
+			if got := types(msgs); got != "user_prompt status:busy text_delta result status:idle" {
+				t.Fatalf("%s", got)
+			}
+			if q := lastRequest(t, e.fake, "GET", "/api/experimental/session/"+fixtureID+"/log").Query; strings.Contains(q, "after=-") {
+				t.Fatalf("query %q", q)
+			}
+		})
+	}
+}
+
+// TestParserInbox: queued prompts (delivery "queue") show when delivered, not when cancelled, and a queued
+// one switched to steer joins the running turn.
+func TestParserInbox(t *testing.T) {
+	p := NewParser("ses_x")
+	feed := func(typ string, data map[string]any) []event.Message {
+		b, _ := json.Marshal(data)
+		return p.Feed(envelope{Type: typ, Data: b})
+	}
+	enqueue := func(id, text, delivery string) []event.Message {
+		return feed("session.inbox.enqueued", map[string]any{"inboxID": id,
+			"item": map[string]any{"type": "user", "payload": map[string]any{"text": text}, "delivery": delivery}})
+	}
+	var msgs []event.Message
+	msgs = append(msgs, enqueue("msg_1", "one", "steer")...)
+	msgs = append(msgs, feed("session.execution.started", nil)...)
+	msgs = append(msgs, enqueue("msg_2", "queued", "queue")...)
+	msgs = append(msgs, enqueue("msg_3", "dropped", "queue")...)
+	msgs = append(msgs, enqueue("msg_4", "switched", "queue")...)
+	msgs = append(msgs, feed("session.inbox.cancelled", map[string]any{"inboxID": "msg_3"})...)
+	msgs = append(msgs, feed("session.inbox.delivery.changed", map[string]any{"inboxID": "msg_4", "delivery": "steer"})...)
+	msgs = append(msgs, feed("session.execution.succeeded", nil)...)
+	msgs = append(msgs, feed("session.execution.started", nil)...)
+	msgs = append(msgs, feed("session.inbox.delivered", map[string]any{"inboxID": "msg_2"})...)
+	msgs = append(msgs, feed("session.inbox.delivered", map[string]any{"inboxID": "msg_3"})...)
+	var texts []string
+	for _, m := range msgs {
+		if u, ok := m.(event.UserPrompt); ok {
+			texts = append(texts, u.Text)
+		}
+	}
+	if got := types(msgs); got != "user_prompt status:busy user_prompt result status:idle status:busy user_prompt" ||
+		strings.Join(texts, "|") != "one|switched|queued" {
+		t.Fatalf("%s %q", got, texts)
 	}
 }

@@ -11,7 +11,7 @@ real opencode has been run.
 |---|---|
 | `service.json` | the shared service's registration file `$XDG_STATE_HOME/opencode/service.json` (§2); tests point its `url`, `pid` and `password` at the fake |
 | `session-list.json` | `GET /api/session`: a titled root session, an untitled one with a `subpath`, a child (subagent) session with `parentID` (hidden from lists) and an archived one (hidden) (§3) |
-| `session-log.jsonl` | the durable log of the titled session, one event envelope per line with `durable.seq` (§4a): a turn with reasoning, a `shell` tool, two `step.ended` usages and `execution.succeeded`; an unknown durable type (`session.viewed`); a second turn with a retry, a failed `edit` and `execution.interrupted` |
+| `session-log.jsonl` | the durable log of the titled session, one event envelope per line with `durable.seq`, numbered from 0 as opencode does (§4a): a turn with reasoning, a `shell` tool, two `step.ended` usages and `execution.succeeded`; an unknown durable type (`session.viewed`); a second turn with a retry, a failed `edit` and `execution.interrupted` |
 | `messages.json` | `GET /api/session/{id}/message`, newest first (§4c): the same two turns as messages (`user`, `assistant` with text, reasoning and tool parts, `idle` with its outcome), for History, Raw and the follower's fallback |
 | `permission-asked.json` | a `permission.asked` event of the global stream (§6) |
 | `form-created.json` | a `form.created` event of the `question` tool: one single-choice and one multi-select field (§7) |

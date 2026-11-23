@@ -18,7 +18,10 @@ import (
 // checked against the pending lists of a followed session every few seconds (missed events while the
 // stream reconnects). Each one goes to the phone through the approval broker; the first reply wins on
 // the server (a TUI may answer first: permission.replied / form.replied then closes the phone's card).
-// Unanswered after --approval-timeout they are rejected (S8: the sessions are reported as hosted).
+// Unanswered after --approval-timeout they are rejected in the sessions agentd created or prompted (S8:
+// those are reported as hosted). In the other sessions of the shared service, which the owner drives from
+// an opencode TUI, the card is only withdrawn: the request stays open there, as a Claude terminal
+// session's dialog stays in its terminal; agentd running must not change how a TUI session behaves.
 
 // watchTypes filters the global stream to what agentd uses (the stream has no session filter, §4b).
 var watchTypes = []string{"permission.asked", "permission.replied", "form.created", "form.replied", "form.cancelled"}
@@ -184,6 +187,27 @@ func (a *Adapter) reconcile(ctx context.Context, srv *server, session string) {
 	}
 }
 
+// isDriven reports whether agentd created or prompted the session (since it started), or the session
+// whose subagent it is (a child asks with its own id, §3).
+func (a *Adapter) isDriven(srv *server, session string) bool {
+	for i := 0; i < 8 && session != ""; i++ {
+		a.mu.Lock()
+		driven := a.driven[session]
+		a.mu.Unlock()
+		if driven {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+		si, err := srv.session(ctx, session)
+		cancel()
+		if err != nil {
+			return false
+		}
+		session = si.ParentID
+	}
+	return false
+}
+
 // track registers a request; false when it is asked already.
 func (a *Adapter) track(srv *server, reqID, session string) (context.Context, bool) {
 	a.mu.Lock()
@@ -292,6 +316,8 @@ func (a *Adapter) askPermission(srv *server, p permRequest) {
 		switch {
 		case ok:
 			body["decision"] = cmp.Or(decisionFor[ans.Decision], "reject")
+		case ans.Decision == approval.Expired && !a.isDriven(srv, p.SessionID):
+			return // the owner's TUI session: left for its own client to answer
 		case ans.Decision == approval.Expired:
 			// With a message the model is told why and goes on (§6).
 			body["decision"], body["message"] = "reject", approval.TimeoutMessage(a.opts.ApprovalTimeout)
@@ -381,6 +407,8 @@ func (a *Adapter) askForm(srv *server, f form) {
 				}
 			}
 			err = srv.do(context.Background(), http.MethodPost, path+"/reply", nil, map[string]any{"answer": answer}, nil)
+		case ans.Decision == approval.Expired && !a.isDriven(srv, f.SessionID):
+			return // the owner's TUI session: left for its own client to answer
 		case ans.Decision == approval.Expired:
 			// Dismissed with a message: the model gets it and goes on (§7).
 			q := url.Values{"message": {approval.TimeoutMessage(a.opts.ApprovalTimeout)}}

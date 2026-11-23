@@ -66,14 +66,17 @@ type Server struct {
 
 type session struct {
 	info      map[string]any
-	events    [][]byte // durable events, envelope JSON, seq = index+1
+	events    [][]byte // durable events, envelope JSON, seq = index (from 0, as opencode's bus.ts)
 	messages  []json.RawMessage
 	perms     map[string]*pending
 	forms     map[string]*pending
 	running   bool
 	interrupt chan struct{}
 	waiters   []chan struct{} // follow=true log readers
+	queue     []queued        // prompts queued behind the running turn (delivery "queue")
 }
+
+type queued struct{ id, text string }
 
 type pending struct {
 	body  map[string]any // the request or form as sent
@@ -200,7 +203,7 @@ func (s *Server) durableLocked(sessionID, typ string, data json.RawMessage) {
 	if ss == nil {
 		return
 	}
-	seq := len(ss.events) + 1
+	seq := len(ss.events)
 	env := map[string]any{"id": s.id("evt_"), "created": now(), "type": typ, "data": data,
 		"durable": map[string]any{"aggregateID": sessionID, "seq": seq, "version": 1}}
 	b, _ := json.Marshal(env)
@@ -434,7 +437,11 @@ func (s *Server) log(w http.ResponseWriter, r *http.Request, id string) {
 		apiError(w, http.StatusNotFound, "NotFoundError", "no route")
 		return
 	}
-	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+	// after is exclusive; without it the log starts at seq 0 (§4a).
+	after, err := strconv.Atoi(r.URL.Query().Get("after"))
+	if err != nil {
+		after = -1
+	}
 	follow := r.URL.Query().Get("follow") == "true"
 	s.mu.Lock()
 	ss := s.sessions[id]
@@ -450,7 +457,7 @@ func (s *Server) log(w http.ResponseWriter, r *http.Request, id string) {
 	synced := false
 	for {
 		s.mu.Lock()
-		events := slices.Clone(ss.events[min(after, len(ss.events)):])
+		events := slices.Clone(ss.events[min(after+1, len(ss.events)):])
 		var wait chan struct{}
 		if follow {
 			wait = make(chan struct{})
@@ -463,10 +470,14 @@ func (s *Server) log(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		if !synced {
 			synced = true
-			m := mustJSON(map[string]any{"type": "log.synced", "aggregateID": id, "seq": after})
-			if s.PayloadOnlyLog {
-				m = mustJSON(map[string]any{"aggregateID": id, "seq": after})
+			marker := map[string]any{"type": "log.synced", "aggregateID": id}
+			if after >= 0 { // an empty log's marker has no seq
+				marker["seq"] = after
 			}
+			if s.PayloadOnlyLog {
+				delete(marker, "type")
+			}
+			m := mustJSON(marker)
 			fmt.Fprintf(w, "event: log.synced\ndata: %s\n\n", m)
 		}
 		fl.Flush()
@@ -531,9 +542,15 @@ func (s *Server) sessionRoute(w http.ResponseWriter, r *http.Request, id string,
 			apiError(w, http.StatusBadRequest, "InvalidRequestError", "text is required")
 			return
 		}
-		msgID := s.prompt(id, ss, b.Text)
+		msgID := s.prompt(id, ss, b.Text, b.Delivery)
 		writeJSON(w, 200, map[string]any{"data": map[string]any{"id": msgID, "sessionID": id, "type": "user",
 			"payload": map[string]any{"text": b.Text}, "delivery": cmp.Or(b.Delivery, "steer")}})
+	case len(rest) == 2 && rest[0] == "inbox" && r.Method == http.MethodDelete:
+		if !s.CancelInbox(id, rest[1]) {
+			apiError(w, http.StatusNotFound, "NotFoundError", "inbox item not pending: "+rest[1])
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case route == "POST interrupt":
 		s.mu.Lock()
 		stopped := ss.running && ss.interrupt != nil
@@ -595,12 +612,50 @@ func (s *Server) fork(w http.ResponseWriter, id string, ss *session) {
 	writeJSON(w, 200, map[string]any{"data": info})
 }
 
-// prompt admits the input and runs the script unless a turn runs (then the input steers it).
-func (s *Server) prompt(id string, ss *session, text string) string {
+// Prompt sends a prompt to a session as another client (an opencode TUI) would. delivery is "steer" (the
+// default, also for "") or "queue" (Ctrl+X Enter: waits for the running turn to end). It returns the
+// inbox id.
+func (s *Server) Prompt(sessionID, text, delivery string) string {
+	s.mu.Lock()
+	ss := s.sessions[sessionID]
+	s.mu.Unlock()
+	if ss == nil {
+		return ""
+	}
+	return s.prompt(sessionID, ss, text, delivery)
+}
+
+// CancelInbox drops a queued prompt (DELETE …/inbox/{id}); false when it is not queued.
+func (s *Server) CancelInbox(sessionID, inboxID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.sessions[sessionID]
+	if ss == nil {
+		return false
+	}
+	i := slices.IndexFunc(ss.queue, func(q queued) bool { return q.id == inboxID })
+	if i < 0 {
+		return false
+	}
+	ss.queue = slices.Delete(ss.queue, i, i+1)
+	s.durableLocked(sessionID, "session.inbox.cancelled", mustJSON(map[string]any{"sessionID": sessionID, "inboxID": inboxID}))
+	return true
+}
+
+// prompt admits the input (session.inbox.enqueued, then .delivered unless it waits in the queue) and runs
+// the script unless a turn runs: then a steered input joins it, a queued one runs when it ends.
+func (s *Server) prompt(id string, ss *session, text, delivery string) string {
+	delivery = cmp.Or(delivery, "steer")
 	s.mu.Lock()
 	msgID := s.id("msg_")
-	s.durableLocked(id, "session.inbox.enqueued", mustJSON(map[string]any{"item": map[string]any{"id": msgID, "type": "user", "payload": map[string]any{"text": text}}}))
-	ss.messages = append(ss.messages, mustJSON(map[string]any{"type": "user", "id": msgID, "time": map[string]any{"created": now()}, "text": text}))
+	s.durableLocked(id, "session.inbox.enqueued", mustJSON(map[string]any{"sessionID": id, "inboxID": msgID,
+		"item": map[string]any{"type": "user", "payload": map[string]any{"text": text}, "delivery": delivery}}))
+	if ss.running && delivery == "queue" {
+		ss.queue = append(ss.queue, queued{id: msgID, text: text})
+		s.mu.Unlock()
+		return msgID
+	}
+	s.deliverLocked(id, ss, msgID, text)
 	if ss.running {
 		s.mu.Unlock()
 		return msgID
@@ -610,6 +665,12 @@ func (s *Server) prompt(id string, ss *session, text string) string {
 	s.mu.Unlock()
 	go s.run(id, ss, text, stop)
 	return msgID
+}
+
+// deliverLocked hands an inbox item to the session: session.inbox.delivered and its user message.
+func (s *Server) deliverLocked(id string, ss *session, msgID, text string) {
+	s.durableLocked(id, "session.inbox.delivered", mustJSON(map[string]any{"sessionID": id, "inboxID": msgID}))
+	ss.messages = append(ss.messages, mustJSON(map[string]any{"type": "user", "id": msgID, "time": map[string]any{"created": now()}, "text": text}))
 }
 
 func (s *Server) emit(id, typ string, data any) {
@@ -748,9 +809,20 @@ func (s *Server) run(id string, ss *session, text string, stop <-chan struct{}) 
 	default:
 		s.durableLocked(id, "session.execution.succeeded", mustJSON(map[string]any{}))
 	}
+	var next *queued
+	if len(ss.queue) > 0 { // the first queued prompt runs next
+		next = &ss.queue[0]
+		ss.queue = ss.queue[1:]
+		s.deliverLocked(id, ss, next.id, next.text)
+		ss.running, ss.interrupt = true, make(chan struct{})
+	}
+	stopNext := ss.interrupt
 	s.mu.Unlock()
 	s.volatile("session.status", map[string]any{"sessionID": id, "status": map[string]string{"type": "idle"}})
 	s.volatile("session.idle", map[string]any{"sessionID": id})
+	if next != nil {
+		go s.run(id, ss, next.text, stopNext)
+	}
 }
 
 // Main runs the fake as "opencode serve --stdio --port 0" and exits.

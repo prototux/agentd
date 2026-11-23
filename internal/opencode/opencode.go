@@ -110,6 +110,7 @@ type Adapter struct {
 	own      *ownServer
 	watchers map[string]context.CancelFunc // by server key
 	asks     map[string]*ask               // pending approvals, by opencode request id
+	driven   map[string]bool               // sessions agentd created or prompted (their approvals time out with a reject)
 
 	startMu sync.Mutex
 	closed  bool
@@ -138,7 +139,7 @@ func New(opts Options) *Adapter {
 		opts.HTTP = &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 			MaxIdleConnsPerHost: 8, IdleConnTimeout: time.Minute}}
 	}
-	return &Adapter{opts: opts, watchers: map[string]context.CancelFunc{}, asks: map[string]*ask{}}
+	return &Adapter{opts: opts, watchers: map[string]context.CancelFunc{}, asks: map[string]*ask{}, driven: map[string]bool{}}
 }
 
 func (a *Adapter) Name() string { return Name }
@@ -263,6 +264,15 @@ func (a *Adapter) serverFor(ctx context.Context, id string) (*server, error) {
 	return nil, errNoServer
 }
 
+// contested reports whether a session agentd's own server runs is also reachable through the shared
+// service (the one last seen by shared): two servers could run it.
+func (a *Adapter) contested(id string) bool {
+	a.mu.Lock()
+	o, shared := a.own, a.svc.srv
+	a.mu.Unlock()
+	return o != nil && shared != nil && o.server() != nil && o.has(id)
+}
+
 // --- sessions ---
 
 func msTime(ms int64) time.Time {
@@ -296,6 +306,16 @@ func (a *Adapter) session(si sessionInfo, active map[string]bool, procs procInfo
 		s.Drive = provider.Drive{Prompt: provider.DriveNone}
 		if _, ok := a.pane(pid); ok {
 			s.Drive = provider.Drive{Prompt: provider.DriveTmux, CanAbort: true}
+		}
+		return s
+	}
+	if a.contested(si.ID) {
+		// agentd's own server runs it and the shared service is up as well, on the same database: a TUI
+		// of the shared service may open it too, so it is not driven from here until the own server has
+		// handed over (it ends once its turns are done, idleLoop) or the user says so (force, S8).
+		s.Liveness, s.Drive = provider.Unknown, provider.Drive{Prompt: provider.DriveNone}
+		if active[si.ID] {
+			s.Status = event.SessionBusy
 		}
 		return s
 	}

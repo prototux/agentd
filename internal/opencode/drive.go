@@ -84,6 +84,18 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 	return id, a.send(ctx, srv, id, req.Text)
 }
 
+// askRules are the permission rules of the sessions agentd creates: shell commands, edits and paths
+// outside the project ask (the phone, through the broker) whatever the agent's rules say. opencode's
+// default agent allows every action (§6), so without them a session started from the phone would run
+// any command unasked. Session rules come after the agent's and the last match wins, so they also turn
+// a configured deny of these actions into an ask (still never run unasked); "always" answers are saved
+// rules, which come later still and keep working.
+var askRules = []map[string]string{
+	{"action": "shell", "resource": "*", "effect": "ask"},
+	{"action": "edit", "resource": "*", "effect": "ask"},
+	{"action": "external_directory", "resource": "*", "effect": "ask"},
+}
+
 func (a *Adapter) create(ctx context.Context, req provider.PromptRequest) (string, error) {
 	cwd := firstNonEmpty(req.Cwd, a.opts.DefaultCwd)
 	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() || !filepath.IsAbs(cwd) {
@@ -101,7 +113,7 @@ func (a *Adapter) create(ctx context.Context, req provider.PromptRequest) (strin
 		return "", err
 	}
 	// The location is always sent: without it the session would open in the server's own directory (§2).
-	body := map[string]any{"location": map[string]any{"directory": cwd}}
+	body := map[string]any{"location": map[string]any{"directory": cwd}, "permissions": askRules}
 	if model != nil {
 		body["model"] = model
 	}
@@ -120,6 +132,9 @@ func (a *Adapter) create(ctx context.Context, req provider.PromptRequest) (strin
 
 func (a *Adapter) send(ctx context.Context, srv *server, id, text string) error {
 	a.touch(srv)
+	a.mu.Lock()
+	a.driven[id] = true
+	a.mu.Unlock()
 	return a.driveError(srv.do(ctx, http.MethodPost, sessionPath(id, "prompt"), nil, map[string]any{"text": text}, nil))
 }
 
@@ -174,7 +189,9 @@ func (a *Adapter) Interrupt(ctx context.Context, id string) error {
 		}
 		return provider.ConflictError("Session is run by another opencode server and has no tmux pane: it cannot be interrupted from here")
 	case provider.Unknown:
-		return provider.ConflictError("Another opencode server may run this session; only the server that runs a turn can interrupt it")
+		if !a.contested(id) { // agentd's own server runs it: that one can stop its turn
+			return provider.ConflictError("Another opencode server may run this session; only the server that runs a turn can interrupt it")
+		}
 	}
 	var v struct {
 		Interrupted bool `json:"interrupted"`

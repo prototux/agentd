@@ -54,12 +54,23 @@ func TestPromptNewSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	var body struct {
-		Location struct{ Directory string } `json:"location"`
-		Model    map[string]string          `json:"model"`
+		Location    struct{ Directory string } `json:"location"`
+		Model       map[string]string          `json:"model"`
+		Permissions []map[string]string        `json:"permissions"`
 	}
 	_ = json.Unmarshal(lastRequest(t, e.fake, "POST", "/api/session").Body, &body)
 	if body.Location.Directory != cwd || body.Model["id"] != "claude-sonnet-5-5" || body.Model["providerID"] != "anthropic" || body.Model["variant"] != "high" {
 		t.Fatalf("create body %+v", body)
+	}
+	// opencode's default agent allows everything (§6): agentd's sessions ask before commands and edits.
+	asks := map[string]bool{}
+	for _, r := range body.Permissions {
+		if r["resource"] == "*" && r["effect"] == "ask" {
+			asks[r["action"]] = true
+		}
+	}
+	if !asks["shell"] || !asks["edit"] || !asks["external_directory"] {
+		t.Fatalf("create permissions %+v", body.Permissions)
 	}
 	msgs := until(t, e.h, id, is[event.Result], 1)
 	if got := types(msgs); got != "user_prompt status:busy status:think_start status:think_end text_delta result status:idle" {
@@ -298,4 +309,118 @@ func TestOwnServerV1Refused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not V2") || e.a.ownPID() != 0 {
 		t.Fatalf("%v", err)
 	}
+}
+
+// TestQueuedPrompt: a prompt queued in a TUI during a turn (Ctrl+X Enter, delivery "queue") is the next
+// turn's prompt once delivered; one deleted before that never shows.
+func TestQueuedPrompt(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	id := newSession(t, e, "run it")
+	pr := waitRequest[event.PermissionRequest](t, e, id)
+	e.fake.Prompt(id, "afterwards", "queue")
+	if dropped := e.fake.Prompt(id, "never mind", "queue"); !e.fake.CancelInbox(id, dropped) {
+		t.Fatal("not queued")
+	}
+	if err := e.a.Permission(ctx, id, pr.ToolUseID, approval.Allow); err != nil {
+		t.Fatal(err)
+	}
+	msgs := until(t, e.h, id, is[event.Result], 2)
+	var prompts []string
+	firstResult, secondPrompt := -1, -1
+	for i, m := range msgs {
+		switch v := m.(type) {
+		case event.UserPrompt:
+			prompts = append(prompts, v.Text)
+			if len(prompts) == 2 {
+				secondPrompt = i
+			}
+		case event.Result:
+			if firstResult < 0 {
+				firstResult = i
+			}
+		}
+	}
+	if strings.Join(prompts, "|") != "run it|afterwards" || secondPrompt < firstResult {
+		t.Fatalf("prompts %q, second at %d, first result at %d: %s", prompts, secondPrompt, firstResult, types(msgs))
+	}
+	if r := last[event.Result](t, msgs); r.Text != "echo: afterwards" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// TestApprovalTimeoutInTUISession: a session agentd never prompted (the owner drives it from an opencode
+// TUI) keeps its permission request when the phone's card expires; agentd does not reject it.
+func TestApprovalTimeoutInTUISession(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, func(o *Options) { o.ApprovalTimeout = 50 * time.Millisecond })
+	e.addFixtures(t)
+	if _, err := e.a.Discover(ctx, provider.ListOptions{}); err != nil { // uses the service: its watcher starts
+		t.Fatal(err)
+	}
+	e.fake.Prompt(fixtureID, "run", "")
+	if pr := last[event.PermissionResult](t, until(t, e.h, fixtureID, is[event.PermissionResult], 1)); pr.Decision != approval.Expired {
+		t.Fatalf("%+v", pr)
+	}
+	time.Sleep(200 * time.Millisecond) // a reply, if any, would be sent right after the expiry
+	for _, r := range e.fake.Requests() {
+		if r.Method == "POST" && strings.HasSuffix(r.Path, "/reply") {
+			t.Fatalf("agentd answered the TUI's request: %s %s", r.Path, r.Body)
+		}
+	}
+	pending := e.fake.Pending(fixtureID)
+	if len(pending) != 1 || !e.fake.Answer(pending[0], map[string]any{"decision": "once"}) {
+		t.Fatalf("pending %v", pending)
+	}
+	if r := last[event.Result](t, until(t, e.h, fixtureID, is[event.Result], 3)); r.Text != "decision: once" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// TestOwnServerHandsOver: a session on agentd's own server is not driven while the shared service is up
+// too (two servers on one database could run it), and the own server ends once its turn is done.
+func TestOwnServerHandsOver(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, func(o *Options) {
+		o.Bin, o.HostEnv, o.IdleTimeout = os.Args[0], []string{"AGENTD_FAKE=opencode"}, time.Hour
+	})
+	svc := filepath.Join(e.state, "service.json")
+	registration, _ := os.ReadFile(svc)
+	os.Remove(svc)
+	id := newSession(t, e, "run")
+	pr := waitRequest[event.PermissionRequest](t, e, id)
+	if e.a.ownPID() <= 0 {
+		t.Fatal("no own server")
+	}
+	// The shared service comes up; it sees the same session (one database).
+	now := time.Now().UnixMilli()
+	e.fake.AddSession(map[string]any{"id": id, "title": "", "location": map[string]any{"directory": t.TempDir()},
+		"time": map[string]any{"created": now, "updated": now}}, nil, nil)
+	os.WriteFile(svc, registration, 0o600)
+	if s, _, _ := e.a.Lookup(ctx, id); s.Liveness != provider.Unknown {
+		t.Fatalf("both servers up: %+v", s)
+	}
+	var conflict provider.ConflictError
+	if _, err := e.a.Prompt(ctx, provider.PromptRequest{Text: "x", SessionID: id}); !errors.As(err, &conflict) {
+		t.Fatalf("prompt without force: %v", err)
+	}
+	if got, _ := e.a.Discover(ctx, provider.ListOptions{}); len(got) != 1 || got[0].ID != id || got[0].Liveness != provider.Unknown {
+		t.Fatalf("listed %+v", got)
+	}
+	// Its turn ends: the own server ends long before its idle timeout, and the session is the shared one's.
+	if err := e.a.Permission(ctx, id, pr.ToolUseID, approval.Allow); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(15 * time.Second); e.a.ownPID() != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("own server still running after the hand-over")
+		}
+	}
+	if s, _, _ := e.a.Lookup(ctx, id); s.Liveness != provider.Hosted {
+		t.Fatalf("after the hand-over: %+v", s)
+	}
+	if _, err := e.a.Prompt(ctx, provider.PromptRequest{Text: "hello", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	lastRequest(t, e.fake, "POST", "/api/session/"+id+"/prompt")
 }
