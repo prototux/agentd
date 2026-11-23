@@ -36,6 +36,7 @@ internal/claude      Claude Code: transcript discovery/tail/parse, hosted headle
 internal/pi          pi: session files, hosted rpc process, liveness
 internal/codex       Codex (EXPERIMENTAL, from docs only): rollouts, writer-lock liveness, hosted app-server
 internal/opencode    opencode V2 (EXPERIMENTAL, from docs only): its HTTP server (shared service or own), durable log
+internal/hermes      Hermes Agent (EXPERIMENTAL, from docs only): its gateway (control socket, WebSocket JSON-RPC)
 internal/hooks       hook receiver (loopback + secret), pending approvals, settings.json install/uninstall
 internal/inject      tmux send-keys, Claude cross-session inbox socket, Stop-hook message queue
 internal/procscan    /proc scan: agent processes, their cwd, tty, tmux pane

@@ -87,16 +87,21 @@ type Settings struct {
 	CodexHome       string // empty: $CODEX_HOME or ~/.codex
 	OpencodeData    string // empty: $XDG_DATA_HOME/opencode or ~/.local/share/opencode
 	OpencodeState   string // empty: $XDG_STATE_HOME/opencode or ~/.local/state/opencode
+	HermesHome      string // empty: $HERMES_HOME or ~/.hermes
 	Verbose         bool
 
 	// Driving.
-	ClaudeBin      string        // claude executable for hosted sessions
-	PiBin          string        // pi executable for hosted sessions
-	CodexBin       string        // codex executable for hosted sessions (experimental adapter)
-	OpencodeBin    string        // opencode executable for agentd's own server (experimental adapter)
-	HostedIdle     time.Duration // a hosted process idle this long is ended (0: never)
-	HookWait       time.Duration // how long a terminal permission request waits for the phone
-	HookSecretFile string        // shared secret of the hook relay
+	ClaudeBin   string // claude executable for hosted sessions
+	PiBin       string // pi executable for hosted sessions
+	CodexBin    string // codex executable for hosted sessions (experimental adapter)
+	OpencodeBin string // opencode executable for agentd's own server (experimental adapter)
+	HermesBin   string // hermes executable for "hermes gateway attach" (experimental adapter)
+	// HermesStartGateway lets a prompt start the Hermes gateway when none runs (it may also start the
+	// owner's messaging bots).
+	HermesStartGateway bool
+	HostedIdle         time.Duration // a hosted process idle this long is ended (0: never)
+	HookWait           time.Duration // how long a terminal permission request waits for the phone
+	HookSecretFile     string        // shared secret of the hook relay
 	// ApprovalTimeout denies a hosted session's permission request or question the phone has not
 	// answered in this long (0: never). Terminal sessions wait HookWait instead.
 	ApprovalTimeout time.Duration
@@ -110,9 +115,9 @@ type Settings struct {
 	SessionProvidersDefault bool
 }
 
-// DefaultSessionProviders is the unfiltered /sessions list: Claude Code, pi, Codex and opencode merged
-// (Codex and opencode only where they are installed).
-const DefaultSessionProviders = "claude,pi,codex,opencode"
+// DefaultSessionProviders is the unfiltered /sessions list: Claude Code, pi, Codex, opencode and Hermes
+// merged (the last three only where they are installed).
+const DefaultSessionProviders = "claude,pi,codex,opencode,hermes"
 
 // DefaultHookSecretFile is where the hook relay's secret lives.
 func DefaultHookSecretFile() string {
@@ -159,11 +164,14 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		codexHome = fs.String("codex-home", "", "Codex directory (default $CODEX_HOME or ~/.codex; experimental adapter)")
 		ocData    = fs.String("opencode-data", "", "opencode data directory, only checked for existence (default $XDG_DATA_HOME/opencode; experimental adapter)")
 		ocState   = fs.String("opencode-state", "", "opencode state directory holding service.json (default $XDG_STATE_HOME/opencode; experimental adapter)")
+		hmHome    = fs.String("hermes-home", "", "Hermes profile directory holding the gateway's control socket (default $HERMES_HOME or ~/.hermes; experimental adapter)")
 		verbose   = fs.Bool("v", false, "log every request")
 		claudeBin = fs.String("claude-bin", "claude", "claude executable for hosted sessions")
 		piBin     = fs.String("pi-bin", "pi", "pi executable for hosted sessions")
 		codexBin  = fs.String("codex-bin", "codex", "codex executable for hosted sessions (experimental adapter)")
 		ocBin     = fs.String("opencode-bin", "opencode", "opencode executable for agentd's own server (experimental adapter)")
+		hmBin     = fs.String("hermes-bin", "hermes", "hermes executable, for 'hermes gateway attach' (experimental adapter)")
+		hmStart   = fs.Bool("hermes-start-gateway", false, "let a prompt start the Hermes gateway when none runs; it may start your messaging bots too (experimental adapter)")
 		idle      = fs.Duration("hosted-idle", 30*time.Minute, "end a hosted process after this long idle (0: never)")
 		hookWait  = fs.Duration("hook-wait", 120*time.Second, "how long a terminal permission request waits for the phone")
 		secret    = fs.String("hook-secret", DefaultHookSecretFile(), "hook relay secret file (created if missing)")
@@ -189,8 +197,10 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 	s := Settings{
 		ConfigPath: *cfgPath, AllowCORS: *cors || getenv("EVEN_ALLOW_CORS") == "1",
 		Name: firstNonEmpty(*name, et.Name), DefaultProvider: firstNonEmpty(et.Provider, "claude"),
-		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, CodexHome: *codexHome, OpencodeData: *ocData, OpencodeState: *ocState, Verbose: *verbose,
-		ClaudeBin: *claudeBin, PiBin: *piBin, CodexBin: *codexBin, OpencodeBin: *ocBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
+		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, CodexHome: *codexHome, OpencodeData: *ocData, OpencodeState: *ocState, HermesHome: *hmHome,
+		Verbose:   *verbose,
+		ClaudeBin: *claudeBin, PiBin: *piBin, CodexBin: *codexBin, OpencodeBin: *ocBin, HermesBin: *hmBin, HermesStartGateway: *hmStart,
+		HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
 		ApprovalTimeout: *approve, PiExtension: DefaultPiExtension(),
 	}
 	if s.HostedIdle < 0 || s.HookWait <= 0 || s.ApprovalTimeout < 0 {

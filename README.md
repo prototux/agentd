@@ -31,7 +31,7 @@ live in a terminal is never hosted, force or not: 409 `session_live`). `/session
 `canApprove`.
 
 `GET /api/sessions` without `?provider=` merges the providers of `--session-providers` (comma list, default
-`claude,pi,codex,opencode`, where a provider not installed here is left out; env `AGENTD_SESSION_PROVIDERS`, in which every
+`claude,pi,codex,opencode,hermes`, where a provider not installed here is left out; env `AGENTD_SESSION_PROVIDERS`, in which every
 name must be served); `?provider=` still picks any one.
 
 **Codex (experimental, untested against the real tool)**: written from Codex's documentation and source only
@@ -45,6 +45,13 @@ on PATH (`--opencode-bin`) or its data directory exists (`--opencode-data`, defa
 elsewhere `provider=opencode` answers 501. It talks to the user's shared opencode service (found through
 `~/.local/state/opencode/service.json`, `--opencode-state`), else to a private `opencode serve` it starts for a prompt.
 Its sessions and its `/info` carry `"experimental": true`.
+
+**Hermes Agent (experimental, untested against the real tool)**: written from Hermes' documentation and source only
+(`docs/protocols/hermes.md`, "Implementation"); Hermes was never run against it. It is on only when `hermes` is on
+PATH (`--hermes-bin`) or its profile directory exists (`--hermes-home`, default `$HERMES_HOME` or `~/.hermes`);
+elsewhere `provider=hermes` answers 501. agentd is a client of the profile's gateway (found through its control
+socket); it never starts one unless `--hermes-start-gateway` (which may also start your messaging bots). A session
+another Hermes client holds is only typed into by tmux. Its sessions and its `/info` carry `"experimental": true`.
 
 Hosted sessions: a permission request or question the phone leaves unanswered for `--approval-timeout` (default
 `30m`, `0` = never) is denied (Claude Code gets a deny saying the phone did not answer; pi's confirm gets

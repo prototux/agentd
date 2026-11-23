@@ -28,6 +28,7 @@ import (
 	"github.com/prototux/agentd/internal/claude"
 	"github.com/prototux/agentd/internal/codex"
 	"github.com/prototux/agentd/internal/config"
+	"github.com/prototux/agentd/internal/hermes"
 	"github.com/prototux/agentd/internal/hooks"
 	"github.com/prototux/agentd/internal/hub"
 	"github.com/prototux/agentd/internal/inject"
@@ -191,6 +192,19 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	} else {
 		reg.Plan("opencode")
 	}
+	// Hermes is EXPERIMENTAL too, on the same terms: served only where its executable or its profile
+	// directory exists. It never starts a gateway unless --hermes-start-gateway.
+	var hm *hermes.Adapter
+	if hermes.Available(s.HermesBin, s.HermesHome) {
+		hm = hermes.New(hermes.Options{
+			Home: s.HermesHome, Bin: s.HermesBin, StartGateway: s.HermesStartGateway, IdleTimeout: s.HostedIdle,
+			ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd, Broker: broker, Tmux: tmux, Log: log,
+		})
+		reg.Register(hm)
+		log.Info("hermes adapter on (experimental, untested against the real tool)")
+	} else {
+		reg.Plan("hermes")
+	}
 	closeAdapters := func(grace time.Duration) {
 		ca.Close(grace)
 		pa.Close(grace)
@@ -199,6 +213,9 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 		}
 		if oc != nil {
 			oc.Close(grace)
+		}
+		if hm != nil {
+			hm.Close(grace)
 		}
 	}
 	listed, err := servedProviders(reg, s.SessionProviders, s.SessionProvidersDefault)
@@ -223,7 +240,7 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 
 // servedProviders checks the providers the unfiltered /sessions lists: each must be served now and is
 // named canonically (claude-sync becomes claude). A name the API accepts but this machine does not
-// serve (codex or opencode where it is not installed) is left out of the default list and refused when set
+// serve (codex, opencode or hermes where it is not installed) is left out of the default list and refused when set
 // explicitly; an unknown name is always refused.
 func servedProviders(reg *provider.Registry, names []string, isDefault bool) ([]string, error) {
 	var out []string

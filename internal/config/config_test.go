@@ -105,9 +105,14 @@ func TestPairingURL(t *testing.T) {
 func TestSessionProvidersAndApprovalTimeout(t *testing.T) {
 	p := writeConfig(t, `{"version":1,"token":"`+tok+`"}`)
 	s, err := Parse([]string{"--config", p}, env(nil), io.Discard)
-	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude", "pi", "codex", "opencode"}) || !s.SessionProvidersDefault ||
-		s.ApprovalTimeout.Minutes() != 30 || s.CodexBin != "codex" || s.OpencodeBin != "opencode" {
+	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude", "pi", "codex", "opencode", "hermes"}) || !s.SessionProvidersDefault ||
+		s.ApprovalTimeout.Minutes() != 30 || s.CodexBin != "codex" || s.OpencodeBin != "opencode" ||
+		s.HermesBin != "hermes" || s.HermesStartGateway {
 		t.Fatalf("defaults: %v %v %v %v", s.SessionProviders, s.SessionProvidersDefault, s.ApprovalTimeout, err)
+	}
+	s, err = Parse([]string{"--config", p, "--hermes-start-gateway", "--hermes-home", "/tmp/hh"}, env(nil), io.Discard)
+	if err != nil || !s.HermesStartGateway || s.HermesHome != "/tmp/hh" {
+		t.Fatalf("hermes flags: %v %q %v", s.HermesStartGateway, s.HermesHome, err)
 	}
 	s, err = Parse([]string{"--config", p}, env(map[string]string{"AGENTD_SESSION_PROVIDERS": " pi , claude"}), io.Discard)
 	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"pi", "claude"}) || s.SessionProvidersDefault {
