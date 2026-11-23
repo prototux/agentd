@@ -201,6 +201,13 @@ func literal(text string) string {
 	return text
 }
 
+// SendKey presses one key, named as tmux names it (C-c, Escape), in the pane: Hermes' classic CLI
+// stops a turn on Ctrl+C.
+func (t *Tmux) SendKey(p Pane, key string) error {
+	_, err := t.run(nil, "send-keys", "-t", p.ID, key)
+	return err
+}
+
 // Interrupt presses Escape in the pane (Claude Code and pi stop the running turn).
 func (t *Tmux) Interrupt(p Pane) error {
 	_, err := t.run(nil, "send-keys", "-t", p.ID, "Escape")
