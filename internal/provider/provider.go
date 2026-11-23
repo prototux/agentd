@@ -197,10 +197,14 @@ type StaleError string
 
 func (e StaleError) Error() string { return string(e) }
 
-// UnsupportedError is returned for a provider name the API accepts but agentd cannot serve yet.
+// UnsupportedError is returned for a provider name the API accepts but agentd cannot serve here: one agentd
+// has an adapter for whose tool is not installed on this machine, or one it has no adapter for.
 type UnsupportedError struct{ Name string }
 
 func (e UnsupportedError) Error() string {
+	if slices.ContainsFunc(Known, func(k Descriptor) bool { return k.Name == e.Name }) {
+		return fmt.Sprintf("Provider %q is not installed on this machine", e.Name)
+	}
 	return fmt.Sprintf("Provider %q is not supported by agentd yet", e.Name)
 }
 

@@ -155,9 +155,9 @@ func TestProviderGuard(t *testing.T) {
 	ts, _ := server(t)
 	expect(t, ts, "GET", "/api/sessions?provider=bogus", "", 400, `{"error":"Unsupported provider \"bogus\". Supported providers: claude, claude-sync, codex, pi"}`)
 	expect(t, ts, "POST", "/api/interrupt", `{"sessionId":"live","provider":"bogus"}`, 400, "")
-	expect(t, ts, "GET", "/api/sessions?provider=codex", "", 200, `{"error":"Provider \"codex\" is not supported by agentd yet","sessions":[]}`)
-	expect(t, ts, "POST", "/api/prompt", `{"text":"hi","provider":"codex"}`, 501, `{"error":"Provider \"codex\" is not supported by agentd yet"}`)
-	expect(t, ts, "GET", "/api/info?provider=codex", "", 501, `{"error":{"code":"provider_unsupported","message":"Provider \"codex\" is not supported by agentd yet"}}`)
+	expect(t, ts, "GET", "/api/sessions?provider=codex", "", 200, `{"error":"Provider \"codex\" is not installed on this machine","sessions":[]}`)
+	expect(t, ts, "POST", "/api/prompt", `{"text":"hi","provider":"codex"}`, 501, `{"error":"Provider \"codex\" is not installed on this machine"}`)
+	expect(t, ts, "GET", "/api/info?provider=codex", "", 501, `{"error":{"code":"provider_unsupported","message":"Provider \"codex\" is not installed on this machine"}}`)
 	expect(t, ts, "POST", "/api/codex/ensure-app-server", "", 501, "")
 	expect(t, ts, "POST", "/api/prompt", `{not json`, 400, `{"error":"Invalid JSON body"}`)
 }
