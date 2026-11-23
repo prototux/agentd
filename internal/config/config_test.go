@@ -105,8 +105,8 @@ func TestPairingURL(t *testing.T) {
 func TestSessionProvidersAndApprovalTimeout(t *testing.T) {
 	p := writeConfig(t, `{"version":1,"token":"`+tok+`"}`)
 	s, err := Parse([]string{"--config", p}, env(nil), io.Discard)
-	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude", "pi", "codex"}) || !s.SessionProvidersDefault ||
-		s.ApprovalTimeout.Minutes() != 30 || s.CodexBin != "codex" {
+	if err != nil || !reflect.DeepEqual(s.SessionProviders, []string{"claude", "pi", "codex", "opencode"}) || !s.SessionProvidersDefault ||
+		s.ApprovalTimeout.Minutes() != 30 || s.CodexBin != "codex" || s.OpencodeBin != "opencode" {
 		t.Fatalf("defaults: %v %v %v %v", s.SessionProviders, s.SessionProvidersDefault, s.ApprovalTimeout, err)
 	}
 	s, err = Parse([]string{"--config", p}, env(map[string]string{"AGENTD_SESSION_PROVIDERS": " pi , claude"}), io.Discard)

@@ -85,12 +85,15 @@ type Settings struct {
 	ClaudeHome      string // empty: ~/.claude
 	PiDir           string // empty: ~/.pi/agent
 	CodexHome       string // empty: $CODEX_HOME or ~/.codex
+	OpencodeData    string // empty: $XDG_DATA_HOME/opencode or ~/.local/share/opencode
+	OpencodeState   string // empty: $XDG_STATE_HOME/opencode or ~/.local/state/opencode
 	Verbose         bool
 
 	// Driving.
 	ClaudeBin      string        // claude executable for hosted sessions
 	PiBin          string        // pi executable for hosted sessions
 	CodexBin       string        // codex executable for hosted sessions (experimental adapter)
+	OpencodeBin    string        // opencode executable for agentd's own server (experimental adapter)
 	HostedIdle     time.Duration // a hosted process idle this long is ended (0: never)
 	HookWait       time.Duration // how long a terminal permission request waits for the phone
 	HookSecretFile string        // shared secret of the hook relay
@@ -107,9 +110,9 @@ type Settings struct {
 	SessionProvidersDefault bool
 }
 
-// DefaultSessionProviders is the unfiltered /sessions list: Claude Code, pi and Codex merged (Codex only
-// where it is installed).
-const DefaultSessionProviders = "claude,pi,codex"
+// DefaultSessionProviders is the unfiltered /sessions list: Claude Code, pi, Codex and opencode merged
+// (Codex and opencode only where they are installed).
+const DefaultSessionProviders = "claude,pi,codex,opencode"
 
 // DefaultHookSecretFile is where the hook relay's secret lives.
 func DefaultHookSecretFile() string {
@@ -154,10 +157,13 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		claude    = fs.String("claude-home", "", "Claude Code directory (default ~/.claude)")
 		pi        = fs.String("pi-dir", "", "pi agent directory (default ~/.pi/agent)")
 		codexHome = fs.String("codex-home", "", "Codex directory (default $CODEX_HOME or ~/.codex; experimental adapter)")
+		ocData    = fs.String("opencode-data", "", "opencode data directory, only checked for existence (default $XDG_DATA_HOME/opencode; experimental adapter)")
+		ocState   = fs.String("opencode-state", "", "opencode state directory holding service.json (default $XDG_STATE_HOME/opencode; experimental adapter)")
 		verbose   = fs.Bool("v", false, "log every request")
 		claudeBin = fs.String("claude-bin", "claude", "claude executable for hosted sessions")
 		piBin     = fs.String("pi-bin", "pi", "pi executable for hosted sessions")
 		codexBin  = fs.String("codex-bin", "codex", "codex executable for hosted sessions (experimental adapter)")
+		ocBin     = fs.String("opencode-bin", "opencode", "opencode executable for agentd's own server (experimental adapter)")
 		idle      = fs.Duration("hosted-idle", 30*time.Minute, "end a hosted process after this long idle (0: never)")
 		hookWait  = fs.Duration("hook-wait", 120*time.Second, "how long a terminal permission request waits for the phone")
 		secret    = fs.String("hook-secret", DefaultHookSecretFile(), "hook relay secret file (created if missing)")
@@ -183,8 +189,8 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 	s := Settings{
 		ConfigPath: *cfgPath, AllowCORS: *cors || getenv("EVEN_ALLOW_CORS") == "1",
 		Name: firstNonEmpty(*name, et.Name), DefaultProvider: firstNonEmpty(et.Provider, "claude"),
-		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, CodexHome: *codexHome, Verbose: *verbose,
-		ClaudeBin: *claudeBin, PiBin: *piBin, CodexBin: *codexBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
+		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, CodexHome: *codexHome, OpencodeData: *ocData, OpencodeState: *ocState, Verbose: *verbose,
+		ClaudeBin: *claudeBin, PiBin: *piBin, CodexBin: *codexBin, OpencodeBin: *ocBin, HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
 		ApprovalTimeout: *approve, PiExtension: DefaultPiExtension(),
 	}
 	if s.HostedIdle < 0 || s.HookWait <= 0 || s.ApprovalTimeout < 0 {

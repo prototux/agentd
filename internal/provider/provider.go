@@ -1,5 +1,5 @@
-// Package provider defines what agentd needs from each coding agent (Claude Code, pi, Codex
-// (experimental), later opencode, Hermes) and the registry that maps the API's provider names onto adapters.
+// Package provider defines what agentd needs from each coding agent (Claude Code, pi, Codex and opencode
+// (experimental), later Hermes) and the registry that maps the API's provider names onto adapters.
 package provider
 
 import (

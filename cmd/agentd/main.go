@@ -31,6 +31,7 @@ import (
 	"github.com/prototux/agentd/internal/hooks"
 	"github.com/prototux/agentd/internal/hub"
 	"github.com/prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/opencode"
 	"github.com/prototux/agentd/internal/pi"
 	"github.com/prototux/agentd/internal/provider"
 )
@@ -177,11 +178,27 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	} else {
 		reg.Plan("codex")
 	}
+	// opencode is EXPERIMENTAL too, on the same terms: served only where its executable or its data
+	// directory exists.
+	var oc *opencode.Adapter
+	if opencode.Available(s.OpencodeBin, s.OpencodeData) {
+		oc = opencode.New(opencode.Options{
+			DataDir: s.OpencodeData, StateDir: s.OpencodeState, Bin: s.OpencodeBin, IdleTimeout: s.HostedIdle,
+			ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd, Broker: broker, Tmux: tmux, Log: log,
+		})
+		reg.Register(oc)
+		log.Info("opencode adapter on (experimental, untested against the real tool)")
+	} else {
+		reg.Plan("opencode")
+	}
 	closeAdapters := func(grace time.Duration) {
 		ca.Close(grace)
 		pa.Close(grace)
 		if cx != nil {
 			cx.Close(grace)
+		}
+		if oc != nil {
+			oc.Close(grace)
 		}
 	}
 	listed, err := servedProviders(reg, s.SessionProviders, s.SessionProvidersDefault)
@@ -206,7 +223,7 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 
 // servedProviders checks the providers the unfiltered /sessions lists: each must be served now and is
 // named canonically (claude-sync becomes claude). A name the API accepts but this machine does not
-// serve (codex where it is not installed) is left out of the default list and refused when set
+// serve (codex or opencode where it is not installed) is left out of the default list and refused when set
 // explicitly; an unknown name is always refused.
 func servedProviders(reg *provider.Registry, names []string, isDefault bool) ([]string, error) {
 	var out []string
