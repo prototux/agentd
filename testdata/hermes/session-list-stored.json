@@ -1,0 +1,5 @@
+{"scope":"stored","next_cursor":null,"sessions":[
+ {"session_id":"20261123_101502_a1b2c3","id":"20261123_101502_a1b2c3","title":"Fix login bug","source":"cli","started_at":1763892902.4,"message_count":6,"running":false,"cwd":"/work/hermes/app","preview":"the login form rejects valid emails","last_reply":"Done: 2 passed.","last_active_at":1763893100.1,"pinned":false},
+ {"session_id":"20261122_181200_d4e5f6","id":"20261122_181200_d4e5f6","title":null,"source":"tui","started_at":1763831520.0,"message_count":2,"running":false,"cwd":"/work/hermes/lib","preview":"explain the build script","last_active_at":1763831600.5,"pinned":true},
+ {"session_id":"cron_nightly.report_20261122","id":"cron_nightly.report_20261122","title":"Nightly report","source":"cron","started_at":1763800000.0,"message_count":4,"running":false}
+]}

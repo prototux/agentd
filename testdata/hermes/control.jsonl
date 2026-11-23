@@ -1,0 +1,6 @@
+{"dir":"out","line":{"protocol":1,"id":1,"verb":"resolve-profile","params":{"home":"/home/user/.hermes"}}}
+{"dir":"in","line":{"ok":true,"protocol":1,"id":1,"result":{"resolve_protocol":1,"state":"ready","attachable":true,"control":"self","endpoint":{"profile_id":"prof_3c1f9a","instance_id":"inst_8b20d4","ws_url":"ws://127.0.0.1:41877/api/ws","ws_protocol":"hermes-gateway-v1","ticket_protocol_prefix":"hermes-gateway-ticket."}}}}
+{"dir":"out","line":{"protocol":1,"id":2,"verb":"session-ticket","params":{"profile_id":"prof_3c1f9a","instance_id":"inst_8b20d4","purpose":"interactive","restart_wait":"refuse"}}}
+{"dir":"in","line":{"ok":true,"protocol":1,"id":2,"result":{"ticket":"TICKET-INVENTED-FOR-THE-FIXTURE","expires_in_seconds":30,"profile_id":"prof_3c1f9a","instance_id":"inst_8b20d4","runtime_protocol":1}}}
+{"dir":"out","line":{"protocol":1,"id":2,"verb":"session-ticket","params":{"profile_id":"prof_3c1f9a","instance_id":"inst_old","purpose":"interactive","restart_wait":"refuse"}}}
+{"dir":"in","line":{"ok":false,"protocol":1,"id":2,"error":"PermissionError: stale runtime instance"}}

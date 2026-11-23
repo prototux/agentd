@@ -35,3 +35,10 @@ Codex is not installed where agentd's experimental Codex adapter was written (ow
 "working in theory only"). Everything under `codex/` was **written by hand from the documented formats**
 (`docs/protocols/codex.md`, from the official docs and source of Codex 0.171.0) and was **never produced by a real
 Codex**; see `codex/README.md`.
+
+## `hermes/`: from docs, not captured
+
+Hermes Agent is not installed where agentd's experimental Hermes adapter was written (owner decision 2026-11-23,
+"working in theory only"). Everything under `hermes/` was **written by hand from the documented protocol**
+(`docs/protocols/hermes.md`, from the official docs and source at `main@0f602c5f`) and was **never produced by a real
+Hermes**; see `hermes/README.md`.
