@@ -1,0 +1,2 @@
+{"timestamp":"2026-11-23T10:15:31.000Z","type":"session_meta","payload":{"id":"019a8c42-eeee-7fff-8000-111111111111","cwd":"/work/proj","cli_version":"0.171.0","source":{"subagent":"review"},"parent_thread_id":"019a8c3e-5f1b-7d20-9a41-3c2b1e0f4a55","history_mode":"legacy"}}
+{"timestamp":"2026-11-23T10:15:31.000Z","type":"event_msg","payload":{"type":"user_message","message":"review this"}}

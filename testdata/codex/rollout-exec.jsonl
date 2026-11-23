@@ -1,0 +1,2 @@
+{"timestamp":"2026-11-23T10:15:30.000Z","type":"session_meta","payload":{"id":"019a8c41-aaaa-7bbb-8ccc-dddddddddddd","cwd":"/work/proj","cli_version":"0.171.0","source":"exec","history_mode":"legacy"}}
+{"timestamp":"2026-11-23T10:15:30.000Z","type":"event_msg","payload":{"type":"user_message","message":"one-shot run"}}

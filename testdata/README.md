@@ -28,3 +28,10 @@ agent's stdin, `out` = read from its stdout.
 | `pi/rpc-connection-error.jsonl` | pi RPC when the provider is unreachable (auto-retry, settle) |
 | `pi/session.jsonl` | the pi session file of the fake-model run |
 | `pi/approve-extension.ts`, `pi/fake-models.json` | the extension and the fake provider config used |
+
+## `codex/`: from docs, not captured
+
+Codex is not installed where agentd's experimental Codex adapter was written (owner decision 2026-11-23,
+"working in theory only"). Everything under `codex/` was **written by hand from the documented formats**
+(`docs/protocols/codex.md`, from the official docs and source of Codex 0.171.0) and was **never produced by a real
+Codex**; see `codex/README.md`.
