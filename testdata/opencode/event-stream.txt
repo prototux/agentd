@@ -1,0 +1,8 @@
+data: {"id":"evt_c","type":"server.connected","data":{}}
+
+: heartbeat
+
+data: {"id":"evt_d1","created":1763900002500,"type":"session.text.delta","location":{"directory":"/work/proj"},"data":{"sessionID":"ses_4f2a1c0b9e7d3AbCdEfGhIjKlMnO","assistantMessageID":"msg_02","ordinal":0,"delta":"Hel"}}
+
+data: {"id":"evt_r1","created":1763900005000,"type":"permission.replied","data":{"sessionID":"ses_4f2a1c0b9e7d3AbCdEfGhIjKlMnO","requestID":"per_01","reply":"once"}}
+

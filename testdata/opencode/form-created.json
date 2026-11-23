@@ -1,0 +1,7 @@
+{"id":"evt_f1","created":1763900004300,"type":"form.created","location":{"directory":"/work/proj"},
+ "data":{"form":{"id":"frm_01","sessionID":"ses_4f2a1c0b9e7d3AbCdEfGhIjKlMnO","title":"Questions",
+  "metadata":{"kind":"question","tool":{"messageID":"msg_02","id":"call_8"}},
+  "fields":[{"key":"q0","type":"string","title":"Beverage","description":"Tea or coffee?","custom":true,
+             "options":[{"value":"Tea","label":"Tea","description":"Hot leaves"},{"value":"Coffee","label":"Coffee","description":"Hot beans"}]},
+            {"key":"q1","type":"multiselect","title":"Extras","description":"Which extras?","custom":true,
+             "options":[{"value":"Milk","label":"Milk"},{"value":"Sugar","label":"Sugar"}]}]}}}

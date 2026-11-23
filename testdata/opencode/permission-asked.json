@@ -1,0 +1,3 @@
+{"id":"evt_p1","created":1763900004200,"type":"permission.asked","location":{"directory":"/work/proj"},
+ "data":{"id":"per_01","sessionID":"ses_4f2a1c0b9e7d3AbCdEfGhIjKlMnO","action":"shell","resources":["git push origin main"],
+  "save":["git push *"],"metadata":{},"source":{"type":"tool","messageID":"msg_02","id":"call_9"},"message":"Push to origin"}}

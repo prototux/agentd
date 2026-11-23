@@ -1,0 +1,13 @@
+{"data":[
+ {"id":"ses_4f2a1c0b9e7d3AbCdEfGhIjKlMnO","projectID":"prj_1","agent":"build","model":{"id":"claude-sonnet-5-5","providerID":"anthropic","variant":"high"},
+  "cost":0.0123,"tokens":{"input":1200,"output":340,"reasoning":0,"cache":{"read":0,"write":0}},"outcome":"interrupted",
+  "time":{"created":1763900000000,"updated":1763900090000,"busy":1763900060000,"idle":1763900090000},
+  "title":"Fix parseToken","location":{"directory":"/work/proj"}},
+ {"id":"ses_4f2a1c0b9e7d4PqRsTuVwXyZaBcD","projectID":"prj_1","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+  "time":{"created":1763800000000,"updated":1763800000000},"subpath":"pkg/x","location":{"directory":"/work/proj"}},
+ {"id":"ses_4f2a1c0b9e7d5ChIlDsEsSiOnXyZ","parentID":"ses_4f2a1c0b9e7d3AbCdEfGhIjKlMnO","projectID":"prj_1","cost":0,
+  "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1763900050000,"updated":1763900055000},
+  "title":"Subagent: explore","location":{"directory":"/work/proj"}},
+ {"id":"ses_4f2a1c0b9e7d6ArChIvEdSeSsIoN","projectID":"prj_2","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+  "time":{"created":1763700000000,"updated":1763700000000,"archived":1763710000000},"title":"Old","location":{"directory":"/work/old"}}
+],"cursor":{}}

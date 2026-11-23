@@ -1,0 +1,16 @@
+{"data":[
+ {"type":"idle","id":"msg_06","time":{"created":1763900090000},"outcome":"interrupted"},
+ {"type":"assistant","id":"msg_05","agent":"build","model":{"id":"claude-sonnet-5-5","providerID":"anthropic"},"time":{"created":1763900061000,"firstToken":1763900064000,"completed":1763900090000},
+  "finish":"unknown","cost":0.001,"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}},
+  "content":[{"type":"tool","id":"call_2","name":"edit","time":{"created":1763900065000,"ran":1763900065100,"completed":1763900066000},
+   "state":{"status":"error","input":{"path":"/work/proj/token.go","oldString":"a","newString":"b"},"error":{"type":"PermissionRejected","message":"The user rejected this edit"}}}]},
+ {"type":"user","id":"msg_03","time":{"created":1763900060000},"text":"Now refactor it","files":[],"agents":[],"skills":[]},
+ {"type":"idle","id":"msg_04","time":{"created":1763900012000},"outcome":"succeeded"},
+ {"type":"assistant","id":"msg_02","agent":"build","model":{"id":"claude-sonnet-5-5","providerID":"anthropic"},"time":{"created":1763900001200,"firstToken":1763900002000,"completed":1763900012000},
+  "finish":"stop","cost":0.006,"tokens":{"input":1200,"output":180,"reasoning":0,"cache":{"read":0,"write":0}},
+  "content":[{"type":"reasoning","text":"Look at the test first."},
+   {"type":"tool","id":"call_1","name":"shell","time":{"created":1763900004000,"ran":1763900004100,"completed":1763900009000},
+    "state":{"status":"completed","input":{"command":"go test ./..."},"content":[{"type":"text","text":"ok  \tpkg\t0.01s"}],"metadata":{}}},
+   {"type":"text","text":"The tests pass now."}]},
+ {"type":"user","id":"msg_01","time":{"created":1763900001000},"text":"Fix the parseToken test","files":[],"agents":[],"skills":[]}
+],"cursor":{}}
