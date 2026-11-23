@@ -230,7 +230,9 @@ How agentd should probe **[I]**: **do not take the lock** (even `LOCK_SH|LOCK_NB
 starting Codex fail with the conflict above). Instead stat the lock file and look its inode up in `/proc/locks`
 (`FLOCK  ADVISORY  WRITE <pid> <maj>:<min>:<inode>`), which also yields the owner PID. Lock held ⇒ live; held by
 the daemon PID (`app-server-daemon/app-server.pid`) ⇒ daemon-hosted; held by agentd's own child ⇒ `hosted`; held
-by another PID ⇒ `terminal`; no lock ⇒ `ended`.
+by another PID ⇒ `terminal`; no lock ⇒ `ended`. The writer lock belongs to the thread store of recent releases;
+which release brought it is not known here (the source read is a shallow clone of rust-v0.171.0) **[N]**, and an
+older Codex writes without it, so "no lock" alone does not prove that nobody writes the thread **[I]**.
 
 ### 6.3 Processes
 
@@ -296,8 +298,13 @@ named notifications. `experimentalApi:true` is needed for experimental fields su
   updates" **[S]** `app-server/src/thread_state.rs:68`, `app-server/src/request_processors/thread_processor.rs:4787`.
   On a thread written by another process it fails with the writer-lock conflict (§6.2) **[I]** from
   `thread-store/src/local/live_writer.rs:86-92`.
-- `thread/fork {threadId, lastTurnId?, beforeTurnId?, ephemeral?}` → new thread id, `forkedFromId` set, emits
-  `thread/started` **[D-AS]**, **[S]** `…/v2/thread.rs:558`. Maps to agentd `Fork`.
+- `thread/fork {threadId, lastTurnId?, beforeTurnId?, ephemeral?, model?, cwd?, approvalPolicy?,
+  approvalsReviewer?, sandbox?, permissions?, config?, …}` → new thread id, `forkedFromId` set, emits
+  `thread/started` **[D-AS]**, **[S]** `…/v2/thread.rs:558-624` (`ThreadForkParams`, rust-v0.171.0: the same
+  overrides as resume; an earlier reading of this section listed only the first four and was wrong). What is not
+  sent is inherited (the parent's or `config.toml`'s settings) **[I]**. Maps to agentd `Fork`.
+- `approvalsReviewer`: `"user"` (default) or `"auto_review"` (alias `guardian_subagent`: a reviewer sub-agent decides
+  approval requests instead of the client) **[S]** `…/v2/shared.rs:275-290`; on start, resume, fork and `turn/start`.
 - `thread/unsubscribe {threadId}` → `{status:"unsubscribed"|"notSubscribed"|"notLoaded"}` **[D-AS]**.
 - `thread/name/set` sets the title (emits `thread/name/updated`) **[D-AS]**.
 
@@ -321,7 +328,9 @@ named notifications. `experimentalApi:true` is needed for experimental fields su
 
 **[D-AS "Turns"]**, **[S]** `…/v2/turn.rs:368` (`TurnInterruptParams {threadId, turnId}`, both required: agentd
 must remember the active turn id from `turn/started`). `turn/start` per-turn overrides (`model`, `cwd`,
-`approvalPolicy`, `sandboxPolicy`, `effort`) stick for later turns. `turn/steer` fails without an active turn and
+`approvalPolicy`, `approvalsReviewer`, `sandboxPolicy`, `effort`) stick for later turns. `sandboxPolicy` is a tagged
+object `{"type":"workspaceWrite"|"readOnly"|"dangerFullAccess"|"externalSandbox", …}` **[S]**
+`…/v2/permissions.rs:541-571` (not the kebab-case `sandbox` string of `thread/start`). `turn/steer` fails without an active turn and
 does not emit `turn/started`. A prompt while busy → `turn/steer`, otherwise `turn/start` **[I]**.
 `thread/queue/add {threadId, input, clientUserMessageId}` (experimental) queues a message, which is what
 `codex queue` uses **[S]** `app-server-protocol/src/protocol/common.rs:666`, `…/v2/thread.rs:963`,
@@ -549,6 +558,10 @@ Codex is available:
    policy) when agentd passes none; agentd should pass none.
 9. `/proc/locks` probing of the writer lock (inode match, PID shown for flock locks inherited across fork).
 10. TUI idle marker, trust-dialog keys for `codex resume` in a new directory, bracketed-paste behaviour under tmux.
+11. Which Codex release brought the writer lock, and whether the process fallback for a TUI without one (§6.2) sees
+    the right threads; whether `thread/fork` with `sandbox`, `approvalPolicy` and `approvalsReviewer` really
+    overrides the parent's settings, and the per-turn `sandboxPolicy` sticks, as `ThreadForkParams` and
+    `TurnStartParams` suggest.
 11. State DB file name and whether rollouts can be missing while the DB lists a thread (remote thread stores).
 12. Docs describe the current release (they mention newer models); fields added after 0.171.0 may appear, and
     some 0.171.0 fields may already be renamed upstream (main at `9e3479e`, 2026-11-23, was not compared in full).
@@ -565,8 +578,8 @@ agentd and this reading of the protocol agree, not that Codex does.
 | Activation | Registered only when `codex` (`--codex-bin`) is on PATH or `CODEX_HOME` (`--codex-home`, `$CODEX_HOME`, `~/.codex`) exists; otherwise `codex` stays a planned name (501, as before). Hosting also needs the executable: without it `/prompt` answers 501 "Codex is not installed here". Every session and `/info` carry `experimental: true`. | |
 | Discover / Lookup | Walks `sessions/YYYY/MM/DD/rollout-*.jsonl` (`.jsonl.zst` skipped, decision 4 provisional), newest mtime first. Head scan: first `session_meta` (id, cwd, `cli_version`, `history_mode`, `source`, `parent_thread_id`), preview from the first user record of the file's history mode, IDE prefix stripped. Title: last `session_index.jsonl` name, else the preview. Hidden from lists (still found by id): `source` `exec` or an object, or a `parent_thread_id` (decision 5 provisional: hide sub-agents). Lookup globs `*-<id>.jsonl` and `*-<id>_*.jsonl`. | §2-§4 |
 | Follow / History / Raw | Tail by offset. The history mode picks the prompt and answer records (legacy `user_message`/`agent_message`, paginated `item_completed` `UserMessage`/`AgentMessage`), so nothing shows twice; tools always come from `response_item` calls paired with their outputs by `call_id` (`item_completed CommandExecution` is ignored: its link to the call is unknown, Unknown 4). Shell argv becomes a command line; `apply_patch` shows the first file. Turn: `task_started` → busy, `task_complete` → result (text `last_agent_message`, `duration_ms`, tokens = difference of cumulative `total_token_usage`), `turn_aborted` → "Interrupted by user". A turn still open when no writer holds the thread is closed. | §3, §5 |
-| Liveness | `thread-writer-locks/<id>.lock` looked up by inode in `/proc/locks` (never locked by agentd). Held by agentd's child (or a descendant) → hosted; by the daemon pid of `app-server-daemon/app-server.pid` → terminal, watch only; by another process → terminal; not held → ended; `/proc/locks` unreadable → unknown (force needed). A busy status comes from an open turn in the tail; `awaiting` cannot be seen (approvals are not persisted). | §6.2, §6.3 |
-| Hosting | Own `codex app-server` child per thread over stdio (decision 1, option a, provisional), `CODEX_HOME` passed on, own process group. `initialize` (clientInfo agentd, `experimentalApi:true`) + `initialized`, then `thread/start {cwd, approvalPolicy:"on-request", sandbox:"workspace-write", serviceName:"agentd", model?}` / `thread/resume {threadId, cwd, approvalPolicy, sandbox, excludeTurns:true}` / `thread/fork {threadId}`; each `turn/start` repeats `approvalPolicy`. A resume refused with "already has an active writer" is 409 `session_live`. One turn at a time, later prompts queued; `turn/interrupt {threadId, turnId}` drops the queue; idle timeout closes stdin (SIGTERM 10 s later if it is still running). | §7 |
+| Liveness | `thread-writer-locks/<id>.lock` looked up by inode in `/proc/locks` (never locked by agentd). Held by agentd's child (or a descendant) → hosted; by the daemon pid of `app-server-daemon/app-server.pid` → terminal, watch only; by another process → terminal; not held → ended; `/proc/locks` unreadable → unknown (force needed). Without the daemon, a `codex` TUI process that holds no lock and is no ancestor of a holder (an older Codex, §6.2) still counts: the thread it names (`codex resume <id>`) is terminal; with no id, the threads of its directory are attributed as for Claude (`procscan.Attribute`): the one surely its own is terminal, the others it may write are unknown (force needed). A busy status comes from an open turn in the tail; `awaiting` cannot be seen (approvals are not persisted). | §6.2, §6.3 |
+| Hosting | Own `codex app-server` child per thread over stdio (decision 1, option a, provisional), `CODEX_HOME` passed on, own process group. `initialize` (clientInfo agentd, `experimentalApi:true`) + `initialized`, then `thread/start {cwd, approvalPolicy:"on-request", sandbox:"workspace-write", serviceName:"agentd", model?}` / `thread/resume {threadId, cwd, approvalPolicy, sandbox, excludeTurns:true}` / `thread/fork {threadId, cwd}`, each with `approvalPolicy:"on-request"`, `approvalsReviewer:"user"`, `sandbox:"workspace-write"` (a fork would otherwise keep the parent's or `config.toml`'s sandbox; danger-full-access never asks); each `turn/start` repeats `approvalPolicy`, `approvalsReviewer` and `sandboxPolicy {type:"workspaceWrite"}`. A resume refused with "already has an active writer" is 409 `session_live`. One turn at a time, later prompts queued; `turn/interrupt {threadId, turnId}` drops the queue; idle timeout closes stdin (SIGTERM 10 s later if it is still running). | §7 |
 | Events | `item/started` → `tool_start` (`shell`, `apply_patch`, `mcp__<server>__<tool>`, dynamic tool name, `web_search`) or `text_start`/`think_start`; `item/agentMessage/delta` → `text_delta`; `item/completed` → `tool_end` (output, exit code, diffs, MCP result) or `text_end`/`think_end`; `turn/plan/updated` → `task_progress`; `thread/tokenUsage/updated` `last` summed per turn; `turn/completed` → `result` (+ `error` when failed); `error` → `error`, or a "Retrying" notification when `willRetry`. | §7.6 |
 | Approvals | Through the approval broker, denied after `--approval-timeout` (S8). Command and file-change requests: allow → `accept`, allowAlways → `acceptForSession` (offered when `availableDecisions` has it, or lists nothing), deny and timeout → `decline` (decision 3 provisional: the turn goes on). `toolUseId` = `itemId`. `requestUserInput` → `user_question`, answers sent back by question id as `{answers:{<id>:{answers:[…]}}}` (`{answers:{}}` on timeout). `item/permissions/requestApproval` → a permission granting all or nothing (`scope` turn or session; shape [I]). MCP elicitations are declined with a notification; any other server request gets JSON-RPC error -32601. `serverRequest/resolved` or the turn's end closes a pending card (`expired`). | §9 |
 | Terminal driving | tmux only, for a TUI process that holds the lock itself or names the thread on its command line (`codex resume <id>`), and only between turns (an approval dialog, invisible in the rollout, can be open only during one, and its keys `y`/`a`/`p`/`d`/`n` would answer it). Text as `send-keys -l`, then Enter after 300 ms (paste-burst rule); multi-line as a bracketed paste. Interrupt: Esc. A daemon thread without a known TUI pane answers 409 explaining that daemon driving is not decided; `force` never hosts a live thread (S8). | §10, §11 |

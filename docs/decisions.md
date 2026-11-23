@@ -341,10 +341,12 @@ reference (no code copied). Research per tool: `docs/protocols/{codex,opencode,h
   `codex app-server` child over stdio, not the shared daemon (no WebSocket client; daemon threads are watch-only
   unless their TUI has a tmux pane); (2) no new drive method; (3) `deny` sends `decline` (the turn continues), not
   `cancel`; (4) `.jsonl.zst` rollouts are skipped; (5) sub-agent and `exec` threads are hidden from lists.
-- **Hosted safety**: new and resumed threads run with `approvalPolicy: on-request` and `sandbox: workspace-write`
-  whatever `config.toml` says, so a hosted Codex never runs outside the sandbox without asking the phone. A fork
-  keeps the parent thread's sandbox (`thread/fork` takes no sandbox parameter); the approval policy is sent again on
-  every `turn/start`.
+- **Hosted safety**: new, resumed and forked threads open with `approvalPolicy: on-request`, `sandbox:
+  workspace-write` and `approvalsReviewer: user` whatever `config.toml` or the parent thread says, and every
+  `turn/start` repeats them (`sandboxPolicy {type: workspaceWrite}`), so a hosted Codex never runs outside the
+  sandbox, nor has a request decided by a reviewer agent, without asking the phone. (Corrected 2026-11-23: this
+  said a fork keeps the parent's sandbox because `thread/fork` took no sandbox parameter; `ThreadForkParams` has
+  the same overrides as resume, so a fork of a danger-full-access thread ran unsandboxed and never asked.)
 - **tmux**: only between turns (approval dialogs are not in the rollout, and their one-letter keys would answer
   them), 300 ms before Enter (`inject.Tmux.SendTextWait`).
 - **Tests**: fixtures from the docs (`testdata/codex/README.md`) and `internal/testutil/fakecodex`; the writer lock is
@@ -372,8 +374,9 @@ reference (no code copied). Research per tool: `docs/protocols/{codex,opencode,h
 - **S8**: a session another opencode server runs (named by a `--standalone` client, or by a client of another server)
   is `terminal` and is never prompted, resumed or forked through agentd's server, force or not (tmux between turns
   only); while any other opencode server runs, every other session is `unknown` and needs `force`. Approvals and
-  questions are rejected after `--approval-timeout` with the timeout text as the model's feedback; a TUI's earlier
-  answer closes the phone's card.
+  questions are rejected after `--approval-timeout` with the timeout text as the model's feedback in the sessions
+  agentd created or prompted; in the owner's other sessions the card is only withdrawn (amended 2026-11-23, below);
+  a TUI's earlier answer closes the phone's card.
 - **Tests**: fixtures from the docs (`testdata/opencode/README.md`) and `internal/testutil/fakeopencode` (in-process as
   the shared service, and the test binary as the private `serve --stdio`). Rejected: a fake that skips Basic auth or
   the lease on stdin (the server choice would go untested).
@@ -419,3 +422,40 @@ labels and capabilities are a static table (`provider.Known`), not asked of each
 installed is still described and `/info` starts no process. The capabilities say what an adapter supports at all; a
 session's `drive` still says what it can do right now. Rejected: an optional interface on each adapter (adapters
 that are not installed are never constructed, so they could not answer).
+
+### Experimental adapters: review fixes (2026-11-23)
+
+A review of the three adapters against their source found these; all fixed inside the owner decision above, with
+regression tests (fakes changed where they shared the wrong reading). Still untested against the real tools.
+- **Codex fork sandbox** (see "Hosted safety" above): `thread/fork` now sends `cwd`, `approvalPolicy`,
+  `approvalsReviewer: user` and `sandbox`; `turn/start` adds `approvalsReviewer` and `sandboxPolicy`. The fake
+  reports what a fork leaves out as "inherited", so a fork without the overrides fails the test.
+- **Codex without the writer lock**: an older Codex writes rollouts without `thread-writer-locks`, so "no lock" was
+  read as "ended" while a TUI wrote the thread. Without the daemon, a `codex` TUI that holds no lock (and is no
+  parent of a holder) now makes the thread it names `terminal`, or the threads of its directory `terminal`/`unknown`
+  via `procscan.Attribute`, as for Claude. Rejected: refusing to host below a `cli_version` (the release that brought
+  the lock is not known here).
+- **opencode sessions ask**: opencode's default agent allows every action, so a session started from the phone ran
+  shell commands and edits without one permission request. `POST /api/session` now carries session rules that ask for
+  `shell`, `edit` and `external_directory`. Trade-off for the owner: session rules win over the agent's, so they also
+  turn a configured `deny` of those actions into an ask (shown on the phone, never run unasked). Rejected: copying the
+  agent's denies into the session (a second request and a snapshot that goes stale), `OPENCODE_CONFIG_CONTENT` for
+  the own server only (sessions created on the shared service would still allow everything). Sessions created in a
+  TUI and prompted from the phone keep their own rules (opencode has no call to change them).
+- **opencode timeouts only where agentd drives**: the shared service's watcher saw the permission requests of the
+  owner's TUI sessions too and rejected them after `--approval-timeout`. Now only sessions agentd created or prompted
+  since it started (and their subagent sessions) get the timeout reject; in the others the phone's card is withdrawn
+  and the TUI keeps its prompt.
+- **opencode hand-over**: a session agentd's own server runs while the shared service is up as well is `unknown`
+  (force needed, interrupt allowed), and the own server ends as soon as it runs nothing and nothing waits for the
+  phone, then the shared service serves it. Rejected: routing to the shared service at once (the own server may still
+  run the turn).
+- **opencode queued prompts**: a prompt queued behind a running turn (`delivery: queue`) showed as a steer of that
+  turn; it now shows on `session.inbox.delivered` (the next turn), never after `session.inbox.cancelled`.
+- **opencode log numbering**: durable sequence numbers start at 0 and `after` is exclusive, so the first read sent
+  `after=0` and lost event 0; the first read now sends no `after`, and seq 0 counts as numbered. Fake and fixture
+  numbered from 1 and were changed with it.
+- **Hermes Ctrl+C**: two interrupts within 2 s quit the classic CLI; a second tmux interrupt to the same pane within
+  3 s is now refused with 409, and the listing is read again after an interrupt.
+- **App** (remote-agents): Codex slash commands are offered only when the text is typed into a Codex TUI (`drive`
+  tmux) or on even-terminal; agentd's own `codex app-server` passes `/compact` to the model as text.
