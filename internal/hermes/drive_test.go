@@ -347,6 +347,10 @@ func TestTmuxDriving(t *testing.T) {
 	if k := sent(); len(k) != 3 || k[2] != "send-keys -t %7 C-c" {
 		t.Fatalf("keys %v", k)
 	}
+	// A second Stop right after (a double tap, a retry) is refused: two Ctrl+C within 2 s exit the CLI.
+	if err := e.a.Interrupt(ctx, untitledID); !errors.As(err, &conflict) || len(sent()) != 3 {
+		t.Fatalf("second interrupt: %v, keys %v", err, sent())
+	}
 	if _, err := e.a.Prompt(ctx, provider.PromptRequest{Text: "z", SessionID: untitledID, Drive: provider.DriveHosted}); !errors.As(err, &conflict) {
 		t.Fatalf("hosted drive of a terminal session: %v", err)
 	}

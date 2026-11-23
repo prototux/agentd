@@ -110,8 +110,9 @@ type Adapter struct {
 	stored   listCache
 	liveRows liveCache
 	procs    procCache
-	subs     map[string]*sub // agentd's own attachments (hosted sessions), by session id
-	asks     map[string]*ask // pending prompts on the phone, by prompt id
+	subs     map[string]*sub      // agentd's own attachments (hosted sessions), by session id
+	asks     map[string]*ask      // pending prompts on the phone, by prompt id
+	ctrlC    map[string]time.Time // last Ctrl+C sent, by tmux pane
 	isClosed bool
 	reaping  bool
 	stop     chan struct{}
@@ -141,7 +142,7 @@ func New(opts Options) *Adapter {
 	if opts.Proc.Root == "" {
 		opts.Proc = procscan.Default
 	}
-	return &Adapter{opts: opts, subs: map[string]*sub{}, asks: map[string]*ask{}, stop: make(chan struct{})}
+	return &Adapter{opts: opts, subs: map[string]*sub{}, asks: map[string]*ask{}, ctrlC: map[string]time.Time{}, stop: make(chan struct{})}
 }
 
 func (a *Adapter) Name() string { return Name }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/prototux/agentd/internal/event"
 	"github.com/prototux/agentd/internal/ids"
@@ -149,9 +150,15 @@ func (a *Adapter) Interrupt(ctx context.Context, id string) error {
 	}
 	switch s.Liveness {
 	case provider.Terminal:
-		// Ctrl+C once: a second press within 2 s would exit the CLI (§5).
+		// Ctrl+C once: a second press within 2 s would exit the CLI (§5), so a repeat (a double tap on
+		// the phone, a retried request) is refused for a while after the last one sent to that pane.
 		if p, ok := a.pane(s.PID); ok && s.Drive.Prompt == provider.DriveTmux {
-			return a.opts.Tmux.SendKey(p, "C-c")
+			if !a.claimCtrlC(p.ID) {
+				return provider.ConflictError("Interrupt already sent: a second Ctrl+C within 2 s would exit the Hermes CLI")
+			}
+			err := a.opts.Tmux.SendKey(p, "C-c")
+			a.forgetListing() // the turn's state changes; the next listing reads it again
+			return err
 		}
 		return provider.ConflictError("Session is held by another Hermes client without a tmux pane: only that client can interrupt it")
 	case provider.Hosted:
@@ -183,4 +190,24 @@ func (a *Adapter) Question(_ context.Context, id, reqID string, answers map[stri
 		return provider.RequestError("No question pending")
 	}
 	return a.opts.Broker.Question(id, reqID, answers)
+}
+
+// ctrlCGap is how long after a Ctrl+C another one to the same pane is refused: more than the CLI's 2 s
+// double-press window (§5), with a margin for keys that tmux delivers late.
+const ctrlCGap = 3 * time.Second
+
+// claimCtrlC records a Ctrl+C for a tmux pane; false when one was sent there within ctrlCGap.
+func (a *Adapter) claimCtrlC(pane string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if at, ok := a.ctrlC[pane]; ok && time.Since(at) < ctrlCGap {
+		return false
+	}
+	for p, at := range a.ctrlC { // keep the map small
+		if time.Since(at) >= ctrlCGap {
+			delete(a.ctrlC, p)
+		}
+	}
+	a.ctrlC[pane] = time.Now()
+	return true
 }
