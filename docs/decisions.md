@@ -318,3 +318,36 @@ Review fixes to S11 (2026-11-22). Choices made inside S11, checked against the o
   (`AgentsState.refreshedWith`); `/info` is asked again before each stream reconnect (last answer kept when it
   is unreachable), so a rollback to even-terminal stops `agents=1`; an agent screen checks agentd first and
   retries its first page instead of falling through to `/events?agentId=`.
+
+## Experimental adapters, owner decision 2026-11-23
+
+Owner: add Codex, opencode and Hermes Agent as **EXPERIMENTAL** adapters, "working in theory only": none is installed
+here and none may be installed for this; implement from their official documentation and public source as a protocol
+reference (no code copied). Research per tool: `docs/protocols/{codex,opencode,hermes}.md`.
+
+### Codex (2026-11-23): experimental, untested against the real tool
+
+`internal/codex`, details in `docs/protocols/codex.md` "Implementation". Choices made inside the owner decision:
+- **Visibility**: registered only when `codex` is on PATH or `CODEX_HOME` exists; otherwise `codex` stays a planned
+  name and nothing changes (on this machine: 501 as before). `--codex-bin`, `--codex-home` flags.
+- **Marker**: sessions and `/info` carry `experimental: true` (additive field, omitted for Claude and pi).
+- **`--session-providers`** default is now `claude,pi,codex`; at start the default list drops names this machine
+  does not serve. A list set by flag or `AGENTD_SESSION_PROVIDERS` is checked as before: a planned or unknown name
+  stops `agentd serve` with exit 2.
+- **S8 rules as for Claude and pi**: a thread whose writer lock another process holds is `terminal` and never
+  resumed or forked into a second writer, with or without `force` (Codex would refuse too: "already has an active
+  writer", mapped to 409); a lock file without a readable `/proc/locks` is `unknown` (force needed).
+- **Provisional answers to the open questions of `codex.md` §13 (owner to confirm)**: (1) hosting runs agentd's own
+  `codex app-server` child over stdio, not the shared daemon (no WebSocket client; daemon threads are watch-only
+  unless their TUI has a tmux pane); (2) no new drive method; (3) `deny` sends `decline` (the turn continues), not
+  `cancel`; (4) `.jsonl.zst` rollouts are skipped; (5) sub-agent and `exec` threads are hidden from lists.
+- **Hosted safety**: new and resumed threads run with `approvalPolicy: on-request` and `sandbox: workspace-write`
+  whatever `config.toml` says, so a hosted Codex never runs outside the sandbox without asking the phone. A fork
+  keeps the parent thread's sandbox (`thread/fork` takes no sandbox parameter); the approval policy is sent again on
+  every `turn/start`.
+- **tmux**: only between turns (approval dialogs are not in the rollout, and their one-letter keys would answer
+  them), 300 ms before Enter (`inject.Tmux.SendTextWait`).
+- **Tests**: fixtures from the docs (`testdata/codex/README.md`) and `internal/testutil/fakecodex`; the writer lock is
+  a real `flock` read back from the real `/proc/locks`. Rejected: a fake that skips the lock (the liveness rule would
+  go untested).
+- **Not verified**: anything against a real Codex. See the "Unknown / unverified" list in `codex.md`.

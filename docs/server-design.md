@@ -34,6 +34,7 @@ internal/event       the message vocabulary (status, user_prompt, text_delta, ..
 internal/provider    Adapter interface + registry
 internal/claude      Claude Code: transcript discovery/tail/parse, hosted headless process, liveness
 internal/pi          pi: session files, hosted rpc process, liveness
+internal/codex       Codex (EXPERIMENTAL, from docs only): rollouts, writer-lock liveness, hosted app-server
 internal/hooks       hook receiver (loopback + secret), pending approvals, settings.json install/uninstall
 internal/inject      tmux send-keys, Claude cross-session inbox socket, Stop-hook message queue
 internal/procscan    /proc scan: agent processes, their cwd, tty, tmux pane
