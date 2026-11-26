@@ -295,6 +295,63 @@ func TestResumeAndFork(t *testing.T) {
 	}
 }
 
+// hostedArgs is the process args of a's hosted session id, for asserting flags reached it.
+func hostedArgs(t *testing.T, a *Adapter, id string) []string {
+	t.Helper()
+	h, ok := a.hostedSession(id)
+	if !ok {
+		t.Fatalf("session %s is not hosted", id)
+	}
+	return h.cmd.Args
+}
+
+// TestAppendSystemPromptAlwaysSet: a hosted Claude is told to use AskUserQuestion instead of asking in
+// plain text (owner decision, 2026-11-25), for a new session, a resume and a fork alike.
+func TestAppendSystemPromptAlwaysSet(t *testing.T) {
+	a, h, root := hostedAdapter(t, Options{})
+	ctx := context.Background()
+	hasPrompt := func(args []string) bool {
+		for i, a := range args {
+			if a == "--append-system-prompt" && i+1 < len(args) && args[i+1] == askUserQuestionPrompt {
+				return true
+			}
+		}
+		return false
+	}
+
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "first", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, h, id, isResult)
+	if args := hostedArgs(t, a, id); !hasPrompt(args) {
+		t.Fatalf("new session args %v", args)
+	}
+	a.Close(2 * time.Second)
+	for deadline := time.Now().Add(5 * time.Second); a.IsHosted(id); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("hosted process did not end")
+		}
+	}
+
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "second", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	untilN(t, h, id, isResult, 2)
+	if args := hostedArgs(t, a, id); !hasPrompt(args) {
+		t.Fatalf("resumed session args %v", args)
+	}
+
+	fork, err := a.Prompt(ctx, provider.PromptRequest{Text: "third", SessionID: id, Fork: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, h, fork, isResult)
+	if args := hostedArgs(t, a, fork); !hasPrompt(args) {
+		t.Fatalf("fork args %v", args)
+	}
+}
+
 // liveRegistry registers this test process as a terminal Claude Code session.
 func liveRegistry(t *testing.T, claudeHome, id, socket string) {
 	t.Helper()

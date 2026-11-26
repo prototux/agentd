@@ -42,6 +42,15 @@ var sessionEnv = []string{
 // child that inherited it would otherwise keep the session registered as hosted forever.
 const waitDelay = 5 * time.Second
 
+// askUserQuestionPrompt (owner decision, 2026-11-25) tells a hosted Claude to use AskUserQuestion
+// instead of asking in plain text: without it, a session started from the phone has been observed
+// asking the owner questions as plain text, which the app has no tappable UI for. Only Claude gets
+// this (the other providers' own UIs already ask through their question mechanism).
+const askUserQuestionPrompt = "The user is driving this session from a phone app. When you need them " +
+	"to choose between options or to answer a question, call the AskUserQuestion tool instead of " +
+	"asking in plain text: the app shows it as a tappable question. Keep using plain text for " +
+	"everything else."
+
 // errClosing: the process is ending (idle timeout); the caller resumes the session in a new one.
 var errClosing = errors.New("the hosted process is ending")
 
@@ -99,7 +108,8 @@ func (a *Adapter) IsHosted(id string) bool {
 // learns its id from system/init, so the caller writes the prompt and then waits for it.
 func (a *Adapter) start(spec startSpec) (*hosted, error) {
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json",
-		"--include-partial-messages", "--verbose", "--permission-prompt-tool", "stdio"}
+		"--include-partial-messages", "--verbose", "--permission-prompt-tool", "stdio",
+		"--append-system-prompt", askUserQuestionPrompt}
 	switch {
 	case spec.fork:
 		args = append(args, "--resume", spec.id, "--fork-session")
