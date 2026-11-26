@@ -216,6 +216,63 @@ func TestQuestionKeys(t *testing.T) {
 	}
 }
 
+// An auto-allowed command publishes exactly one permission_result (Auto, Decision allowed), never a
+// permission_request: the phone never sees a card for it.
+func TestPolicyAutoAllows(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	b.Policy = NewPolicy("")
+	if err := b.Policy.Set(true, nil); err != nil {
+		t.Fatal(err)
+	}
+	req := Request{SessionID: "s", Provider: "claude", ToolName: "Bash", ToolUseID: "t1", Input: map[string]any{"command": "touch b.txt"}}
+	ans, ok := b.Ask(context.Background(), req)
+	if !ok || ans.Decision != Allow {
+		t.Fatalf("%+v %v", ans, ok)
+	}
+	if got := s.types(); len(got) != 1 || got[0] != "permission_result" {
+		t.Fatalf("published %v", got)
+	}
+	res := s.msgs[0].(event.PermissionResult)
+	if !res.Auto || res.Decision != "allowed" || res.ToolUseID != "t1" {
+		t.Fatalf("%+v", res)
+	}
+	if b.Pending("s") {
+		t.Fatal("left pending")
+	}
+}
+
+// A still-ask command, a non-shell tool and a Question are not decided by the policy: they go to the
+// phone as without one.
+func TestPolicyLeavesSomeToThePhone(t *testing.T) {
+	s := &sink{}
+	b := NewBroker(s)
+	b.Policy = NewPolicy("")
+	if err := b.Policy.Set(true, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, req := range map[string]Request{
+		"still-ask command": {SessionID: "s1", Provider: "claude", ToolName: "Bash", Input: map[string]any{"command": "rm -rf /tmp/x"}},
+		"non-shell tool":    {SessionID: "s2", Provider: "claude", ToolName: "Read", Input: map[string]any{"path": "/x"}},
+		"question":          {SessionID: "s3", Provider: "claude", ToolName: "AskUserQuestion", Kind: Question, Questions: []event.Question{{Question: "Q"}}},
+	} {
+		done := make(chan Answer, 1)
+		go func() {
+			a, _ := b.Ask(context.Background(), req)
+			done <- a
+		}()
+		waitPending(t, b, req.SessionID)
+		if req.Kind == Question {
+			if err := b.Question(req.SessionID, "", map[string]string{"": "x"}); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		} else if err := b.Permission(req.SessionID, "", Allow); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		<-done
+	}
+}
+
 func TestQuestionsDecode(t *testing.T) {
 	var input map[string]any
 	_ = json.Unmarshal([]byte(`{"questions":[{"question":"Tea or coffee?","header":"Beverage","options":[{"label":"Tea","description":"Tea"}],"multiSelect":false}]}`), &input)

@@ -96,6 +96,9 @@ type PermissionResult struct {
 	Decision string `json:"decision"`
 	// ToolUseID names the request this resolves (agentd extension).
 	ToolUseID string `json:"toolUseId,omitempty"`
+	// Auto marks a decision the "always allow Bash" policy made without reaching the phone: no
+	// permission_request precedes it (agentd extension).
+	Auto bool `json:"auto,omitempty"`
 }
 
 type QuestionOption struct {

@@ -14,12 +14,18 @@
 // answer without an id is also refused for a request that opened after another one in the session
 // ended unanswered (expired, cancelled) less than a minute ago, or after one was answered a moment ago:
 // a client that names no request may still show the old card, or send a tap twice.
+//
+// A Broker with a Policy (policy.go) answers some permission requests itself, before any of the above:
+// a shell command, the policy on for its session and provider, and the command matching none of the
+// built-in still-ask list is allowed at once, with no permission_request published at all (so the phone
+// never sees a card for it) and a permission_result marked Auto.
 package approval
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,6 +133,12 @@ type Broker struct {
 	sink provider.Sink
 	now  func() time.Time // time.Now; tests move it
 
+	// Policy is the "always allow Bash" policy (nil: off, the default, today's behaviour): set once
+	// before Ask is ever called, as Receiver.Hosted and the like are.
+	Policy *Policy
+	// Log is where an auto-allowed call is logged; nil uses slog.Default().
+	Log *slog.Logger
+
 	mu      sync.Mutex
 	pending map[string][]*pending
 	closed  map[closedKey]closed
@@ -136,9 +148,36 @@ func NewBroker(sink provider.Sink) *Broker {
 	return &Broker{sink: sink, now: time.Now, pending: map[string][]*pending{}, closed: map[closedKey]closed{}}
 }
 
+func (b *Broker) log() *slog.Logger {
+	if b.Log != nil {
+		return b.Log
+	}
+	return slog.Default()
+}
+
+// autoAllowLogLen bounds the command text logged for an auto-allowed call.
+const autoAllowLogLen = 120
+
+// autoAllow answers req at once, as the policy decided: no permission_request is published (so the
+// phone never sees a card for it), only the permission_result that closes it, with Auto set.
+func (b *Broker) autoAllow(req Request) (Answer, bool) {
+	cmd, _ := Command(req)
+	b.log().Info("bash auto-allowed", "session", req.SessionID, "provider", req.Provider, "tool", req.ToolName,
+		"command", event.Truncate(cmd, autoAllowLogLen))
+	b.publish(req.SessionID, event.PermissionResult{
+		ToolName: req.ToolName, Summary: event.Summarize(req.ToolName, req.Input), Decision: "allowed",
+		ToolUseID: req.ToolUseID, Auto: true,
+	})
+	return Answer{Decision: Allow}, true
+}
+
 // Ask publishes the request and waits for the phone's answer. ok is false when ctx ends first, or
-// when req.Timeout passes first: then ans.Decision is Expired and the caller must deny.
+// when req.Timeout passes first: then ans.Decision is Expired and the caller must deny. The "always
+// allow Bash" policy (Broker.Policy) may decide first instead, without reaching the phone at all.
 func (b *Broker) Ask(ctx context.Context, req Request) (ans Answer, ok bool) {
+	if b.Policy != nil && b.Policy.AutoAllow(req) {
+		return b.autoAllow(req)
+	}
 	p := &pending{ch: make(chan Answer, 1)}
 	b.mu.Lock()
 	if req.ToolUseID == "" || b.findLocked(req.SessionID, req.ToolUseID) != nil {
