@@ -141,7 +141,13 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 		// Without the secret every hook call is refused, which Claude Code treats as no hook.
 		log.Warn("hook secret unavailable: terminal sessions will not reach the phone", "err", err)
 	}
+	policy := approval.NewPolicy(s.PolicyFile)
+	if err := policy.Load(); err != nil {
+		// Safe default: all off, as if the file were missing (never refuse to start over this).
+		log.Warn("bash-auto-allow policy file unreadable or corrupt, treating as all off", "path", s.PolicyFile, "err", err)
+	}
 	broker := approval.NewBroker(h)
+	broker.Policy, broker.Log = policy, log
 	stopQueue := &inject.StopQueue{}
 	tmux := &inject.Tmux{}
 	receiver := &hooks.Receiver{Secret: secret, Broker: broker, Stop: stopQueue, Sink: h, Wait: s.HookWait, Log: log}
@@ -228,6 +234,7 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	srv := &api.Server{
 		Token: s.Token, Registry: reg, Hub: h, Version: version, Expose: s.Expose(),
 		DefaultProvider: s.DefaultProvider, SessionProviders: listed, AllowCORS: s.AllowCORS, Log: log, LogRequests: s.Verbose,
+		Policy: policy,
 	}
 	mux := http.NewServeMux()
 	mux.Handle(hooks.Path, receiver) // loopback + secret, outside the token-checked API
