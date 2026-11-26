@@ -465,3 +465,59 @@ regression tests (fakes changed where they shared the wrong reading). Still unte
 The provisional answers above (Codex §13, opencode §9, Hermes §8) are confirmed as owner decisions, including
 Codex `deny` → `decline` (the command is skipped, the turn goes on). To revisit once a real install shows how the
 tools behave. Shipped as v1.0.0-rc.2.
+
+### "Always allow Bash" policy (2026-11-25)
+
+The owner wants shell-command permission requests auto-approved, configurable globally, per provider, and per
+session, instead of every one reaching the phone.
+
+- **Scope**: only the shell-execution tool of each provider (`approval.IsShell`, verified against each host):
+  Claude `Bash` (`internal/claude/host.go` `canUseTool`, and the same `PermissionRequest` hook for terminal
+  sessions, `internal/hooks/receiver.go`), Codex `shell` (`internal/codex/host.go`
+  `item/commandExecution/requestApproval`), pi `bash` (`internal/pi/host.go` `gatedTools`), opencode `shell` or
+  `bash` (`internal/opencode/approve.go` `permInput`, keyed on the permission's `Action`), Hermes `terminal`
+  (`internal/hermes/host.go` `askApproval`). Every one of them carries the command text in
+  `Request.Input["command"]`. A request the policy cannot read a command out of is never auto-allowed. A
+  subagent's request (`Request.AgentID` set) is covered the same way: it carries the same session, provider and
+  tool name as the main conversation's.
+- **Precedence**: a session's own in-memory override, else the provider's, else the global switch; each absent
+  level inherits the next. Session overrides are kept in memory only (never persisted), so a stale "yes" from an
+  earlier conversation never outlives agentd restarting.
+- **Still-ask list**: a fixed, built-in safety net, no owner setting and no API to change it: `sudo`; `rm` with
+  both recursive and force (`-rf`, `-fr`, `-r -f`, `-Rf`, `--recursive --force`, `-rfv`, …); `git push` with
+  `-f`, `--force`, `--force-with-lease`, or a `+refspec`; `git reset --hard`; `git clean` with force in any
+  combined form; `dd`; `mkfs` (including `mkfs.ext4` and the like). Matching is on word boundaries anywhere in
+  the command text split on `&&`/`;`/`|`/newline (not a shell parse), so it is found the same after those
+  separators, inside a quoted `bash -c '...'`, or after an `env X=1` assignment. This is a safety net against
+  accidents, not a security boundary: shell text can disguise any of it (a variable, a wrapper script, base64,
+  an alias), and a determined agent or a prompt-injected one can reach the same effect another way; it only
+  catches the plain, undisguised form appearing literally in the command text. Each entry has a short human
+  label, exposed through `GET /api/policy`'s `stillAsk`.
+- **Persistence**: the global switch and the provider overrides persist to `~/.config/agentd/policy.json` (the
+  hook secret's directory, `config.DefaultPolicyFile`), atomically (temp file + rename) and 0600, since the
+  policy decides what runs without asking and is as sensitive as the hook secret next to it. A missing file is
+  all off; a corrupt one is logged as a warning by `cmd/agentd` and also treated as all off (agentd never
+  refuses to start over a bad policy file).
+- **No card for an auto-allowed call**: the Broker (`internal/approval/approval.go`), given a `*Policy`, decides
+  in `Ask` before publishing anything: when the policy says yes, no `permission_request` is published at all
+  (the phone never sees a card for it), only the `permission_result` that would have closed it, with a new
+  `"auto": true` field, and `slog.Info("bash auto-allowed", ...)` with the command truncated to 120 characters.
+  A nil `*Policy` (a `Broker` nobody wired one into) keeps today's behaviour exactly: every request reaches the
+  phone.
+- **API**: `GET /api/policy`, `PUT /api/policy`, `POST /api/sessions/{id}/policy` (internal/api/policy.go);
+  `/api/sessions` items and `/api/status` gain `bashAutoAllow` (effective) and, only when a session override is
+  set, `bashAutoAllowSession`; `/api/info` gains `"policy": true` so the app can hide the policy UI on
+  even-terminal, which has no such thing. Provider names in `PUT /api/policy`'s `providers` are validated
+  against the five known providers (`approval.KnownProviders`), not against what this agentd instance happens to
+  run: the policy for a provider agentd does not serve yet still has somewhere to live. Same token auth as every
+  other `/api/` route.
+- **Not done**: no UI; the Android app is expected to build one against the API above.
+
+### AskUserQuestion from phone-hosted Claude sessions (2026-11-25)
+
+Observed: in sessions started from the phone, Claude has asked the owner questions as plain text instead of
+calling `AskUserQuestion`, which the app has no tappable UI for (only Claude's own `AskUserQuestion` tool call
+becomes a `user_question` message). Every hosted Claude start (new, resume, fork) now carries
+`--append-system-prompt` with a fixed sentence (`internal/claude/host.go`'s `askUserQuestionPrompt`) asking it to
+call `AskUserQuestion` for choices and questions, plain text for everything else. Only Claude: the other
+providers' own UIs already turn their question mechanism into a phone card without this nudge.

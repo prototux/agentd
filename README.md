@@ -34,6 +34,16 @@ live in a terminal is never hosted, force or not: 409 `session_live`). `/session
 `claude,pi,codex,opencode,hermes`, where a provider not installed here is left out; env `AGENTD_SESSION_PROVIDERS`, in which every
 name must be served); `?provider=` still picks any one.
 
+**"Always allow Bash" policy** (`docs/decisions.md`, "Always allow Bash policy"): auto-approves shell-command
+permission requests, globally, per provider, or per session, skipping the phone for a plain, undisguised shell
+command that is not on a small built-in still-ask list (`sudo`, `rm -rf`, `git push --force`, `git reset --hard`,
+`git clean -f`, `dd`, `mkfs`). `GET /api/policy` and `PUT /api/policy` read and replace the global switch and the
+provider overrides (persisted to `~/.config/agentd/policy.json`, `--policy` to change the path); `POST
+/api/sessions/{id}/policy` sets or clears (`null`) one session's in-memory override. `/api/sessions` items and
+`/api/status` gain `bashAutoAllow` (the effective value) and, only when a session has its own override,
+`bashAutoAllowSession`; `/api/info` gains `"policy": true`. An auto-allowed call publishes no `permission_request`
+(no card on the phone), only a `permission_result` with `"auto": true`.
+
 **Codex (experimental, untested against the real tool)**: written from Codex's documentation and source only
 (`docs/protocols/codex.md`, "Implementation"); Codex was never run against it. It is on only when `codex` is on
 PATH (`--codex-bin`) or `~/.codex` exists (`--codex-home`, `$CODEX_HOME`); elsewhere `provider=codex` answers 501 as
