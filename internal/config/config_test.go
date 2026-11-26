@@ -102,6 +102,18 @@ func TestPairingURL(t *testing.T) {
 	}
 }
 
+func TestPolicyFileFlag(t *testing.T) {
+	p := writeConfig(t, `{"version":1,"token":"`+tok+`"}`)
+	s, err := Parse([]string{"--config", p}, env(nil), io.Discard)
+	if err != nil || s.PolicyFile != DefaultPolicyFile() {
+		t.Fatalf("default: %q %v", s.PolicyFile, err)
+	}
+	s, err = Parse([]string{"--config", p, "--policy", "/tmp/custom-policy.json"}, env(nil), io.Discard)
+	if err != nil || s.PolicyFile != "/tmp/custom-policy.json" {
+		t.Fatalf("flag: %q %v", s.PolicyFile, err)
+	}
+}
+
 func TestSessionProvidersAndApprovalTimeout(t *testing.T) {
 	p := writeConfig(t, `{"version":1,"token":"`+tok+`"}`)
 	s, err := Parse([]string{"--config", p}, env(nil), io.Discard)

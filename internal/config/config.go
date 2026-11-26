@@ -102,6 +102,7 @@ type Settings struct {
 	HostedIdle         time.Duration // a hosted process idle this long is ended (0: never)
 	HookWait           time.Duration // how long a terminal permission request waits for the phone
 	HookSecretFile     string        // shared secret of the hook relay
+	PolicyFile         string        // "always allow Bash" policy's persisted Global and Providers
 	// ApprovalTimeout denies a hosted session's permission request or question the phone has not
 	// answered in this long (0: never). Terminal sessions wait HookWait instead.
 	ApprovalTimeout time.Duration
@@ -123,6 +124,13 @@ const DefaultSessionProviders = "claude,pi,codex,opencode,hermes"
 func DefaultHookSecretFile() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "agentd", "hook-secret")
+}
+
+// DefaultPolicyFile is where the "always allow Bash" policy's Global and Providers persist (owner
+// decision, 2026-11-25), next to the hook secret.
+func DefaultPolicyFile() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "agentd", "policy.json")
 }
 
 // DefaultPiExtension is where the pi approval extension is written. Without a home directory the
@@ -175,6 +183,7 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		idle      = fs.Duration("hosted-idle", 30*time.Minute, "end a hosted process after this long idle (0: never)")
 		hookWait  = fs.Duration("hook-wait", 120*time.Second, "how long a terminal permission request waits for the phone")
 		secret    = fs.String("hook-secret", DefaultHookSecretFile(), "hook relay secret file (created if missing)")
+		policy    = fs.String("policy", DefaultPolicyFile(), "\"always allow Bash\" policy file (created on first change)")
 		approve   = fs.Duration("approval-timeout", 30*time.Minute, "deny a hosted session's permission request or question unanswered this long (0: never)")
 		listed    = fs.String("session-providers", DefaultSessionProviders, "providers GET /api/sessions lists without ?provider= (comma list; env AGENTD_SESSION_PROVIDERS)")
 	)
@@ -200,7 +209,7 @@ func Parse(args []string, getenv func(string) string, stderr io.Writer) (Setting
 		Cwd: et.Cwd, ClaudeHome: *claude, PiDir: *pi, CodexHome: *codexHome, OpencodeData: *ocData, OpencodeState: *ocState, HermesHome: *hmHome,
 		Verbose:   *verbose,
 		ClaudeBin: *claudeBin, PiBin: *piBin, CodexBin: *codexBin, OpencodeBin: *ocBin, HermesBin: *hmBin, HermesStartGateway: *hmStart,
-		HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret,
+		HostedIdle: *idle, HookWait: *hookWait, HookSecretFile: *secret, PolicyFile: *policy,
 		ApprovalTimeout: *approve, PiExtension: DefaultPiExtension(),
 	}
 	if s.HostedIdle < 0 || s.HookWait <= 0 || s.ApprovalTimeout < 0 {
