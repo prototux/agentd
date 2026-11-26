@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prototux/agentd/internal/approval"
 	"github.com/prototux/agentd/internal/hub"
 	"github.com/prototux/agentd/internal/provider"
 )
@@ -37,6 +38,9 @@ type Server struct {
 	LogRequests bool
 	// Heartbeat is the SSE comment period (15 s).
 	Heartbeat time.Duration
+	// Policy is the "always allow Bash" policy (nil: Handler makes an in-memory, all-off one, so every
+	// handler below can read it without a nil check; cmd/agentd always gives it a real, persisted one).
+	Policy *approval.Policy
 }
 
 const maxBody = 1 << 20
@@ -48,6 +52,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.Log == nil {
 		s.Log = slog.Default()
+	}
+	if s.Policy == nil {
+		s.Policy = approval.NewPolicy("")
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/sessions", s.sessions)
@@ -66,6 +73,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions/{id}/agents", s.agents)
 	mux.HandleFunc("GET /api/metrics", s.metrics)
 	mux.HandleFunc("POST /api/codex/ensure-app-server", s.codexAppServer)
+	mux.HandleFunc("GET /api/policy", s.policyGet)
+	mux.HandleFunc("PUT /api/policy", s.policyPut)
+	mux.HandleFunc("POST /api/sessions/{id}/policy", s.sessionPolicy)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "Not found") })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "Not found") })
 
@@ -138,7 +148,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			return
 		}
 		var b requestBody
-		if r.Method == http.MethodPost {
+		if r.Method == http.MethodPost || r.Method == http.MethodPut {
 			data, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "Could not read the request body")
@@ -173,7 +183,7 @@ func cors(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", o)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

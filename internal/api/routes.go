@@ -34,13 +34,18 @@ type sessionJSON struct {
 	CanApprove bool   `json:"canApprove"`
 	// Experimental (agentd extension) marks a provider adapter never run against the real agent.
 	Experimental bool `json:"experimental,omitempty"`
+	// BashAutoAllow and BashAutoAllowSession are the "always allow Bash" policy (agentd extension):
+	// the effective value, and, only when this session has its own override, that override.
+	BashAutoAllow        bool  `json:"bashAutoAllow"`
+	BashAutoAllowSession *bool `json:"bashAutoAllowSession,omitempty"`
 }
 
-func toJSON(s provider.Session) sessionJSON {
+func (s *Server) toJSON(sess provider.Session) sessionJSON {
+	eff, override := s.bashAutoAllowFields(sess)
 	return sessionJSON{
-		ID: s.ID, Title: s.Title, Timestamp: timestamp(s.Updated), Cwd: s.Cwd, Provider: s.Provider,
-		Status: s.Status, Liveness: string(s.Liveness), Drive: s.Drive.Prompt, CanApprove: s.Drive.CanApprove,
-		Experimental: s.Experimental,
+		ID: sess.ID, Title: sess.Title, Timestamp: timestamp(sess.Updated), Cwd: sess.Cwd, Provider: sess.Provider,
+		Status: sess.Status, Liveness: string(sess.Liveness), Drive: sess.Drive.Prompt, CanApprove: sess.Drive.CanApprove,
+		Experimental: sess.Experimental, BashAutoAllow: eff, BashAutoAllowSession: override,
 	}
 }
 
@@ -107,7 +112,7 @@ func (s *Server) sessions(w http.ResponseWriter, r *http.Request) {
 	all = all[:min(len(all), limit)]
 	out := make([]sessionJSON, 0, len(all))
 	for _, x := range all {
-		out = append(out, toJSON(x))
+		out = append(out, s.toJSON(x))
 	}
 	resp := map[string]any{"sessions": out}
 	if len(errs) > 0 {
@@ -141,6 +146,9 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 		"extra":    map[string]string{"expose": s.Expose},
 		// providers is an agentd extension: what this server knows and runs, for a client's picker.
 		"server": map[string]any{"name": "agentd", "version": s.Version, "providers": s.Registry.Providers()},
+		// policy (agentd extension) says the "always allow Bash" API exists, so the app can hide its UI
+		// on even-terminal, which has no such thing.
+		"policy": true,
 	}
 	if info.Experimental {
 		resp["experimental"] = true // agentd extension, as on sessions
@@ -291,10 +299,16 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	eff, override := s.bashAutoAllowFields(sess)
+	resp := map[string]any{
 		"state": s.state(sess), "sessionId": sess.ID, "provider": sess.Provider,
 		"liveness": sess.Liveness, "drive": sess.Drive.Prompt, "canApprove": sess.Drive.CanApprove,
-	})
+		"bashAutoAllow": eff,
+	}
+	if override != nil {
+		resp["bashAutoAllowSession"] = *override
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) messages(w http.ResponseWriter, r *http.Request) {

@@ -223,9 +223,9 @@ func TestStatusAndPrompt(t *testing.T) {
 	ts, _ := server(t)
 	expect(t, ts, "GET", "/api/status", "", 400, `{"error":"Missing 'sessionId'"}`)
 	expect(t, ts, "GET", "/api/status?sessionId=nope", "", 404, `{"error":"Session not found"}`)
-	expect(t, ts, "GET", "/api/status?sessionId=live", "", 200, `{"canApprove":false,"drive":"none","liveness":"terminal","provider":"claude","sessionId":"live","state":"busy"}`)
+	expect(t, ts, "GET", "/api/status?sessionId=live", "", 200, `{"bashAutoAllow":false,"canApprove":false,"drive":"none","liveness":"terminal","provider":"claude","sessionId":"live","state":"busy"}`)
 	// A wrong provider guess still finds the session.
-	expect(t, ts, "GET", "/api/status?sessionId=p1&provider=claude", "", 200, `{"canApprove":false,"drive":"none","liveness":"ended","provider":"pi","sessionId":"p1","state":"idle"}`)
+	expect(t, ts, "GET", "/api/status?sessionId=p1&provider=claude", "", 200, `{"bashAutoAllow":false,"canApprove":false,"drive":"none","liveness":"ended","provider":"pi","sessionId":"p1","state":"idle"}`)
 
 	expect(t, ts, "POST", "/api/prompt", `{}`, 400, `{"error":"Missing 'text' field"}`)
 	expect(t, ts, "POST", "/api/prompt", `{"text":"hi","sessionId":"live"}`, 409, `{"code":"session_live","error":"Session is running in a terminal and cannot be driven"}`)
@@ -263,7 +263,7 @@ func TestMessagesAndHistory(t *testing.T) {
 
 func TestInfoAndMisc(t *testing.T) {
 	ts, _ := server(t)
-	expect(t, ts, "GET", "/api/info", "", 200, `{"account":{"email":"user@example.org"},"extra":{"expose":"off"},"model":"claude-x","provider":"claude","server":{"name":"agentd","providers":[`+
+	expect(t, ts, "GET", "/api/info", "", 200, `{"account":{"email":"user@example.org"},"extra":{"expose":"off"},"model":"claude-x","policy":true,"provider":"claude","server":{"name":"agentd","providers":[`+
 		`{"name":"claude","label":"Claude Code","installed":true,"experimental":false,"canFollow":true,"canHost":true,"canDriveTerminal":true,"canApprove":true},`+
 		`{"name":"pi","label":"pi","installed":true,"experimental":false,"canFollow":true,"canHost":true,"canDriveTerminal":true,"canApprove":true},`+
 		`{"name":"codex","label":"Codex","installed":false,"experimental":true,"canFollow":true,"canHost":true,"canDriveTerminal":true,"canApprove":true}],`+
