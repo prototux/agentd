@@ -12,6 +12,7 @@ import (
 	"github.com/prototux/agentd/internal/event"
 	"github.com/prototux/agentd/internal/ids"
 	"github.com/prototux/agentd/internal/inject"
+	"github.com/prototux/agentd/internal/procscan"
 	"github.com/prototux/agentd/internal/provider"
 )
 
@@ -34,7 +35,7 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 		return a.startNew(ctx, req)
 	}
 	if !req.Fork {
-		if h, ok := a.hostedSession(req.SessionID); ok {
+		if h, ok := a.hostedSession(req.SessionID); ok && !a.takenOver(req.SessionID, h) {
 			if err := h.prompt(req.Text); err == nil {
 				return req.SessionID, nil
 			} else if !errors.Is(err, errClosing) {
@@ -180,17 +181,22 @@ func (a *Adapter) terminalDrive(s provider.Session, reg *RegEntry) provider.Driv
 	}
 	if _, ok := a.pane(s); ok {
 		d.CanAbort = true
+	} else if _, ok := a.relay(s); ok {
+		d.CanAbort = true
 	}
 	return d
 }
 
-// methods lists the delivery methods a terminal session offers, best first: tmux types the words as
-// the user's, the inbox delivers them as another session's message, the Stop hook only when a turn
-// ends (so only for a running turn, unless asked for by name).
+// methods lists the delivery methods a terminal session offers, best first: tmux and agentd's pty
+// relay type the words as the user's, the inbox delivers them as another session's message, the Stop
+// hook only when a turn ends (so only for a running turn, unless asked for by name).
 func (a *Adapter) methods(s provider.Session, reg *RegEntry, explicit bool) []string {
 	var out []string
 	if _, ok := a.pane(s); ok {
 		out = append(out, provider.DriveTmux)
+	}
+	if _, ok := a.relay(s); ok {
+		out = append(out, provider.DrivePTY)
 	}
 	if reg != nil && reg.MessagingSocketPath != "" {
 		if _, err := inject.PeerToken(filepath.Join(a.opts.Home, "sessions"), reg.PID, reg.ProcStart); err == nil {
@@ -208,6 +214,13 @@ func (a *Adapter) pane(s provider.Session) (inject.Pane, bool) {
 		return inject.Pane{}, false
 	}
 	return a.opts.Tmux.PaneFor(s.PID)
+}
+
+func (a *Adapter) relay(s provider.Session) (inject.Relay, bool) {
+	if a.opts.Term == nil || s.PID <= 0 {
+		return inject.Relay{}, false
+	}
+	return a.opts.Term.RelayFor(s.PID)
 }
 
 // deliver sends a prompt to a terminal session by the best method, or the one the client named.
@@ -233,6 +246,12 @@ func (a *Adapter) deliver(ctx context.Context, s provider.Session, req provider.
 		}
 		p, _ := a.pane(s)
 		return a.opts.Tmux.SendText(p, req.Text)
+	case provider.DrivePTY:
+		if err := a.tmuxSafe(s); err != nil {
+			return err
+		}
+		r, _ := a.relay(s)
+		return a.opts.Term.SendText(r, req.Text, 50*time.Millisecond)
 	case provider.DriveInbox:
 		tok, err := inject.PeerToken(filepath.Join(a.opts.Home, "sessions"), reg.PID, reg.ProcStart)
 		if err != nil {
@@ -254,8 +273,8 @@ func (a *Adapter) deliver(ctx context.Context, s provider.Session, req provider.
 	return provider.ErrSessionLive
 }
 
-// tmuxSafe refuses to type into a pane that may show a permission or question dialog: the text would
-// answer it (a leading digit picks an option, Enter confirms the highlighted "Yes"). Every source that
+// tmuxSafe refuses to type into a pane (or a relay's pty) that may show a permission or question
+// dialog: the text would answer it (a leading digit picks an option, Enter confirms the highlighted "Yes"). Every source that
 // can know says no dialog is open: the broker (a PermissionRequest hook waits), the hook receiver (a
 // dialog opened and its tool call has not finished), and the registry read now, not from the cache.
 // A session that neither the registry nor the hooks report on cannot show its state, so it is refused
@@ -280,7 +299,7 @@ func (a *Adapter) tmuxSafe(s provider.Session) error {
 }
 
 func (a *Adapter) Interrupt(ctx context.Context, id string) error {
-	if h, ok := a.hostedSession(id); ok {
+	if h, ok := a.hostedSession(id); ok && !a.takenOver(id, h) {
 		return h.interrupt()
 	}
 	s, ok, err := a.Lookup(ctx, id)
@@ -295,6 +314,9 @@ func (a *Adapter) Interrupt(ctx context.Context, id string) error {
 	}
 	if p, ok := a.pane(s); ok {
 		return a.opts.Tmux.Interrupt(p)
+	}
+	if r, ok := a.relay(s); ok {
+		return a.opts.Term.Interrupt(r)
 	}
 	return provider.ConflictError("Session is running in a terminal and cannot be interrupted from here")
 }
@@ -311,6 +333,46 @@ func (a *Adapter) Question(_ context.Context, id, reqID string, answers map[stri
 		return provider.RequestError("No question pending")
 	}
 	return a.opts.Broker.Question(id, reqID, answers)
+}
+
+// takenOver reports whether a process other than the hosted one has the session open: the user
+// resumed it in a terminal ("agentd resume", claude --resume) to go on there. The hosted process is
+// then asked to end (stdin closed; a running turn finishes first) and the terminal's process is the
+// session's from now on, so one conversation never runs in two processes.
+func (a *Adapter) takenOver(id string, h *hosted) bool {
+	if h.hasYielded() {
+		return true
+	}
+	pid := h.pid()
+	other := 0
+	if e, ok := a.reg.other(id, pid); ok {
+		other = e.PID
+	} else {
+		for _, p := range a.running() {
+			if p.PID != pid && procscan.Flag(p.Args, "--resume", "-r", "--session-id") == id && !slices.Contains(p.Args, "--fork-session") {
+				other = p.PID
+				break
+			}
+		}
+	}
+	if other == 0 {
+		return false
+	}
+	if h.yield() {
+		a.log().Info("session resumed in a terminal: ending its hosted process", "session", id, "terminal_pid", other)
+	}
+	return true
+}
+
+// hostedPIDs lists the processes agentd hosts, which are not terminal sessions.
+func (a *Adapter) hostedPIDs() map[int]bool {
+	a.hmu.Lock()
+	defer a.hmu.Unlock()
+	out := make(map[int]bool, len(a.hosts))
+	for _, h := range a.hosts {
+		out[h.pid()] = true
+	}
+	return out
 }
 
 // hostedIDs lists the hosted sessions.

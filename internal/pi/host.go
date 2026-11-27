@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 	"github.com/prototux/agentd/internal/approval"
 	"github.com/prototux/agentd/internal/event"
 	"github.com/prototux/agentd/internal/ids"
+	"github.com/prototux/agentd/internal/procscan"
 	"github.com/prototux/agentd/internal/provider"
 )
 
@@ -44,6 +46,7 @@ type hostedPi struct {
 	mu       sync.Mutex
 	busy     bool
 	closing  bool
+	yielded  bool // a terminal resumed the session: this process is ending and no longer its host
 	queue    []string
 	dialogs  map[string]context.CancelFunc
 	toolArgs map[string]map[string]any // tool_execution_end does not repeat the arguments
@@ -85,10 +88,44 @@ func (a *Adapter) hostedSession(id string) (*hostedPi, bool) {
 	return h, ok
 }
 
-// IsHosted reports whether agentd runs the session.
+// IsHosted reports whether agentd runs the session. A session resumed in a terminal is the
+// terminal's, even while the hosted process ends.
 func (a *Adapter) IsHosted(id string) bool {
-	_, ok := a.hostedSession(id)
-	return ok
+	h, ok := a.hostedSession(id)
+	return ok && !h.hasYielded()
+}
+
+// takenOver reports whether a pi other than the hosted one has the session open (the user resumed it
+// in a terminal: "agentd resume", pi --session <id>, seen in the arguments a pty relay started it
+// with or, for a pi that keeps its own, in its command line), as Claude's adapter does: the hosted
+// process is then asked to end and the terminal's pi is the session's from now on.
+func (a *Adapter) takenOver(id string, h *hostedPi) bool {
+	if h.hasYielded() {
+		return true
+	}
+	for _, p := range append(a.relayed(), a.running()...) {
+		if p.PID == h.cmd.Process.Pid || slices.Contains(p.Args, "--fork") {
+			continue
+		}
+		if s := idFromName(procscan.Flag(p.Args, "--session", "--session-id")); len(s) >= 8 && strings.HasPrefix(id, s) {
+			if h.yield() {
+				a.log().Info("session resumed in a terminal: ending its hosted process", "session", id, "terminal_pid", p.PID)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// hostedPIDs lists the processes agentd hosts, which are not terminal sessions.
+func (a *Adapter) hostedPIDs() map[int]bool {
+	a.hmu.Lock()
+	defer a.hmu.Unlock()
+	out := make(map[int]bool, len(a.hosts))
+	for _, h := range a.hosts {
+		out[h.cmd.Process.Pid] = true
+	}
+	return out
 }
 
 // startPi runs pi for a new session (id, cwd), a resumed one (path) or a fork of one (from + new id).
@@ -292,6 +329,24 @@ func (h *hostedPi) state() string {
 		return event.SessionBusy
 	}
 	return event.SessionIdle
+}
+
+// yield hands the session over to a terminal that resumed it: the process ends as close does, once.
+func (h *hostedPi) yield() bool {
+	h.mu.Lock()
+	first := !h.yielded
+	h.yielded = true
+	h.mu.Unlock()
+	if first {
+		h.close()
+	}
+	return first
+}
+
+func (h *hostedPi) hasYielded() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.yielded
 }
 
 func (h *hostedPi) close() {
@@ -615,7 +670,8 @@ func (h *hostedPi) dialog(ev rpcLine) {
 // --- adapter side ---
 
 // Prompt starts a hosted pi session, sends to a hosted one, or resumes (or forks) an ended one. A pi
-// running in a terminal is driven through its tmux pane when it has one, else 409.
+// running in a terminal is driven through its tmux pane or agentd's pty relay when it has one, else
+// 409.
 func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (string, error) {
 	if a.opts.Sink == nil {
 		if req.SessionID != "" {
@@ -637,7 +693,7 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 		}
 		return id, h.prompt(req.Text)
 	}
-	if h, ok := a.hostedSession(req.SessionID); ok && !req.Fork {
+	if h, ok := a.hostedSession(req.SessionID); ok && !req.Fork && !a.takenOver(req.SessionID, h) {
 		if err := h.prompt(req.Text); !errors.Is(err, errClosing) {
 			return req.SessionID, err
 		}
@@ -665,6 +721,9 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 	case s.Liveness == provider.Terminal && !req.Force:
 		if p, ok := a.pane(s); ok && (req.Drive == "" || req.Drive == provider.DriveTmux) {
 			return s.ID, a.opts.Tmux.SendText(p, req.Text)
+		}
+		if r, ok := a.relay(s); ok && (req.Drive == "" || req.Drive == provider.DrivePTY) {
+			return s.ID, a.opts.Term.SendText(r, req.Text, 50*time.Millisecond)
 		}
 		return "", provider.ErrSessionLive
 	}
@@ -700,7 +759,7 @@ func (a *Adapter) Prompt(ctx context.Context, req provider.PromptRequest) (strin
 }
 
 func (a *Adapter) Interrupt(ctx context.Context, id string) error {
-	if h, ok := a.hostedSession(id); ok {
+	if h, ok := a.hostedSession(id); ok && !a.takenOver(id, h) {
 		return h.interrupt()
 	}
 	s, ok, err := a.Lookup(ctx, id)
@@ -715,6 +774,9 @@ func (a *Adapter) Interrupt(ctx context.Context, id string) error {
 	}
 	if p, ok := a.pane(s); ok {
 		return a.opts.Tmux.Interrupt(p)
+	}
+	if r, ok := a.relay(s); ok {
+		return a.opts.Term.Interrupt(r)
 	}
 	return provider.ConflictError("Session is running in a terminal and cannot be interrupted from here")
 }

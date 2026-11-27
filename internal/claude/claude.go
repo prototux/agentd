@@ -56,6 +56,7 @@ type Options struct {
 	Hooks           HookState // the hook receiver
 	Stop            *inject.StopQueue
 	Tmux            *inject.Tmux
+	Term            *inject.Term // pty relays ("agentd claude" outside tmux)
 	Log             *slog.Logger
 }
 
@@ -250,13 +251,21 @@ func (a *Adapter) meta(f file) meta {
 // live fills liveness, status, drive and pid for a session.
 func (a *Adapter) live(s *provider.Session, f *file, byCwd map[string]procscan.Match) {
 	s.Drive = provider.Drive{Prompt: provider.DriveNone}
+	hostPID := 0
 	if h, ok := a.hostedSession(s.ID); ok {
-		s.Liveness, s.Status, s.PID = provider.Hosted, h.status(), h.pid()
-		s.Drive = provider.Drive{Prompt: provider.DriveHosted, CanApprove: true, CanAnswer: true, CanAbort: true}
-		return
+		if !a.takenOver(s.ID, h) {
+			s.Liveness, s.Status, s.PID = provider.Hosted, h.status(), h.pid()
+			s.Drive = provider.Drive{Prompt: provider.DriveHosted, CanApprove: true, CanAnswer: true, CanAbort: true}
+			return
+		}
+		hostPID = h.pid() // ending: the terminal that resumed the session is the one to describe
 	}
 	var reg *RegEntry
-	if e, ok := a.reg.get(s.ID); ok {
+	e, ok := a.reg.get(s.ID)
+	if ok && hostPID != 0 && e.PID == hostPID {
+		e, ok = a.reg.other(s.ID, hostPID)
+	}
+	if ok {
 		s.Liveness, s.Status, s.PID = provider.Terminal, e.State(), e.PID
 		reg = &e
 	} else {
@@ -284,8 +293,9 @@ func (a *Adapter) unregistered(files []file) map[string]procscan.Match {
 	entries, pids := a.reg.load()
 	out := map[string]procscan.Match{}
 	byDir := map[string][]procscan.Proc{}
+	hosted := a.hostedPIDs()
 	for _, p := range a.running() {
-		if pids[p.PID] || slices.Contains(p.Args, "--version") {
+		if pids[p.PID] || hosted[p.PID] || slices.Contains(p.Args, "--version") {
 			continue
 		}
 		if id := procscan.Flag(p.Args, "--resume", "-r", "--session-id"); id != "" && !slices.Contains(p.Args, "--fork-session") {

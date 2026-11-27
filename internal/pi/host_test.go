@@ -11,6 +11,7 @@ import (
 	"github.com/prototux/agentd/internal/approval"
 	"github.com/prototux/agentd/internal/event"
 	"github.com/prototux/agentd/internal/hub"
+	"github.com/prototux/agentd/internal/procscan"
 	"github.com/prototux/agentd/internal/provider"
 	"github.com/prototux/agentd/internal/testutil/fakepi"
 )
@@ -365,5 +366,38 @@ func TestInstallExtensionGuardsItsLocation(t *testing.T) {
 		if err := InstallExtension(p); err == nil {
 			t.Fatalf("%q accepted", p)
 		}
+	}
+}
+
+// A session started on the phone and then resumed in a terminal ("agentd resume" runs pi --session
+// <id>): the terminal's pi takes over and the hosted one ends.
+func TestTerminalResumeTakesOverHosted(t *testing.T) {
+	proc := t.TempDir()
+	a, h, root := hostedPiAdapter(t, func(o *Options) { o.Proc = procscan.Scanner{Root: proc} })
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "say hi", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := a.hostedSession(id)
+	untilN(t, h, id, isResult, 1)
+
+	pd := filepath.Join(proc, "4242")
+	os.MkdirAll(pd, 0o755)
+	os.WriteFile(filepath.Join(pd, "stat"), []byte("4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77 0 0\n"), 0o644)
+	os.WriteFile(filepath.Join(pd, "cmdline"), []byte("node\x00/usr/bin/pi\x00--session\x00"+id+"\x00"), 0o644)
+	os.Symlink(root, filepath.Join(pd, "cwd"))
+
+	s, ok, _ := a.Lookup(ctx, id)
+	if !ok || s.Liveness != provider.Terminal || s.PID != 4242 {
+		t.Fatalf("after the terminal resumed it: %+v %v", s, ok)
+	}
+	select {
+	case <-host.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the hosted process did not end")
+	}
+	if a.IsHosted(id) {
+		t.Fatal("still hosted")
 	}
 }

@@ -551,3 +551,34 @@ func TestFollowAfterHostedShowsLaterTerminalTurns(t *testing.T) {
 		t.Fatalf("%d prompts in the buffer, want the hosted one and the terminal one", prompts)
 	}
 }
+
+// A session started on the phone and then resumed in a terminal ("agentd resume"): the terminal's
+// process takes over, the hosted one ends, and prompts no longer go to it.
+func TestTerminalResumeTakesOverHosted(t *testing.T) {
+	a, h, root := hostedAdapter(t, Options{})
+	ctx := context.Background()
+	id, err := a.Prompt(ctx, provider.PromptRequest{Text: "say hi", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := a.hostedSession(id)
+	until(t, h, id, isResult)
+
+	liveRegistry(t, a.opts.Home, id, "") // this test process now has the session open in a terminal
+	s, _, _ := a.Lookup(ctx, id)
+	if s.Liveness != provider.Terminal || s.PID != os.Getpid() {
+		t.Fatalf("after the terminal resumed it: %+v", s)
+	}
+	select {
+	case <-host.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the hosted process did not end")
+	}
+	if a.IsHosted(id) {
+		t.Fatal("still hosted")
+	}
+	// No tmux, relay or inbox here: the prompt is refused rather than resumed in a second process.
+	if _, err := a.Prompt(ctx, provider.PromptRequest{Text: "again", SessionID: id}); !errors.Is(err, provider.ErrSessionLive) {
+		t.Fatalf("prompt after the takeover: %v", err)
+	}
+}

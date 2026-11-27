@@ -54,6 +54,7 @@ type Options struct {
 	Sink          provider.Sink
 	Broker        *approval.Broker
 	Tmux          *inject.Tmux
+	Term          *inject.Term // pty relays ("agentd pi" outside tmux)
 	Log           *slog.Logger
 }
 
@@ -285,13 +286,32 @@ func (a *Adapter) running() []procscan.Proc {
 	return a.procs
 }
 
-// liveByID maps session ids to the pi process that has them open: by --session/--session-id, else
-// by cwd to the sessions of that directory written since the process started (procscan.Attribute;
-// pi has no registry).
+// liveByID maps session ids to the pi process that has them open: by --session/--session-id (as a
+// pty relay started it: pi rewrites its own command line to "pi"), else by cwd to the sessions of that
+// directory written since the process started (procscan.Attribute; pi has no registry).
 func (a *Adapter) liveByID(files []file) map[string]procscan.Match {
 	out := map[string]procscan.Match{}
 	byCwd := map[string][]procscan.Proc{}
+	hosted := a.hostedPIDs()
+	claimed := map[int]bool{}
+	for _, p := range a.relayed() {
+		if hosted[p.PID] {
+			continue
+		}
+		if want := idFromName(procscan.Flag(p.Args, "--session", "--session-id")); want != "" {
+			for _, f := range files {
+				if id := idFromName(f.path); strings.HasPrefix(id, want) {
+					out[id] = procscan.Match{Proc: p, Exact: true}
+					claimed[p.PID] = true
+					break
+				}
+			}
+		}
+	}
 	for _, p := range a.running() {
+		if hosted[p.PID] || claimed[p.PID] {
+			continue
+		}
 		if s := procscan.Flag(p.Args, "--session", "--session-id"); s != "" {
 			out[idFromName(s)] = procscan.Match{Proc: p, Exact: true}
 			continue
@@ -327,7 +347,7 @@ func (a *Adapter) session(f file, m meta, live map[string]procscan.Match) provid
 		ID: m.id, Provider: Name, Title: m.title, Cwd: m.cwd, Updated: f.mod, Path: f.path,
 		Status: event.SessionIdle, Liveness: provider.Ended, Drive: provider.Drive{Prompt: provider.DriveNone},
 	}
-	if h, ok := a.hostedSession(m.id); ok {
+	if h, ok := a.hostedSession(m.id); ok && !a.takenOver(m.id, h) {
 		s.Liveness, s.Status, s.PID = provider.Hosted, h.state(), h.cmd.Process.Pid
 		s.Drive = provider.Drive{Prompt: provider.DriveHosted, CanApprove: true, CanAnswer: true, CanAbort: true}
 		return s
@@ -339,6 +359,8 @@ func (a *Adapter) session(f file, m meta, live map[string]procscan.Match) provid
 		}
 		if _, ok := a.pane(s); ok {
 			s.Drive = provider.Drive{Prompt: provider.DriveTmux, CanAbort: true}
+		} else if _, ok := a.relay(s); ok {
+			s.Drive = provider.Drive{Prompt: provider.DrivePTY, CanAbort: true}
 		}
 		// pi writes a message when it completes: a trailing prompt, tool result or tool call means a
 		// turn is running.
@@ -530,6 +552,27 @@ func (a *Adapter) pane(s provider.Session) (inject.Pane, bool) {
 		return inject.Pane{}, false
 	}
 	return a.opts.Tmux.PaneFor(s.PID)
+}
+
+// relayed lists the pi processes that run under a pty relay, with the arguments the relay gave them.
+func (a *Adapter) relayed() []procscan.Proc {
+	if a.opts.Term == nil {
+		return nil
+	}
+	var out []procscan.Proc
+	for _, r := range a.opts.Term.Relays() {
+		if procscan.Program(r.Args) == "pi" {
+			out = append(out, procscan.Proc{PID: r.PID, Args: r.Args})
+		}
+	}
+	return out
+}
+
+func (a *Adapter) relay(s provider.Session) (inject.Relay, bool) {
+	if a.opts.Term == nil || s.PID <= 0 {
+		return inject.Relay{}, false
+	}
+	return a.opts.Term.RelayFor(s.PID)
 }
 
 func firstNonEmpty(s ...string) string {

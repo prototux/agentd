@@ -80,6 +80,7 @@ type hosted struct {
 	early    []event.Message // published before the id was known
 	busy     bool
 	closing  bool
+	yielded  bool // a terminal resumed the session: this process is ending and no longer its host
 	queue    []string
 	ctl      map[string]context.CancelFunc // can_use_tool requests waiting for the phone
 	ctlSeq   int
@@ -98,10 +99,11 @@ func (a *Adapter) hostedSession(id string) (*hosted, bool) {
 	return h, ok
 }
 
-// IsHosted reports whether agentd runs the session (the hook receiver leaves those alone).
+// IsHosted reports whether agentd runs the session (the hook receiver leaves those alone). A session
+// resumed in a terminal is the terminal's, even while the hosted process ends.
 func (a *Adapter) IsHosted(id string) bool {
-	_, ok := a.hostedSession(id)
-	return ok
+	h, ok := a.hostedSession(id)
+	return ok && !h.hasYielded()
 }
 
 // start launches a process for spec and, unless it forks, registers it under spec.id at once. A fork
@@ -328,6 +330,25 @@ func (h *hosted) pid() int {
 		return 0
 	}
 	return h.cmd.Process.Pid
+}
+
+// yield hands the session over to a terminal that resumed it: the process ends as close does, once.
+// It reports whether this call did it.
+func (h *hosted) yield() bool {
+	h.mu.Lock()
+	first := !h.yielded
+	h.yielded = true
+	h.mu.Unlock()
+	if first {
+		h.close()
+	}
+	return first
+}
+
+func (h *hosted) hasYielded() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.yielded
 }
 
 // close ends the session by closing stdin (Claude Code exits on its own).

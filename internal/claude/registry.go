@@ -51,6 +51,7 @@ type registry struct {
 	mu      sync.Mutex
 	at      time.Time
 	entries map[string]RegEntry // by session id
+	all     map[string][]RegEntry
 	pids    map[int]bool
 }
 
@@ -60,7 +61,7 @@ func (r *registry) load() (map[string]RegEntry, map[int]bool) {
 	if r.entries != nil && time.Since(r.at) < r.ttl {
 		return r.entries, r.pids
 	}
-	entries, pids := map[string]RegEntry{}, map[int]bool{}
+	entries, all, pids := map[string]RegEntry{}, map[string][]RegEntry{}, map[int]bool{}
 	files, _ := filepath.Glob(filepath.Join(r.dir, "*.json"))
 	for _, f := range files {
 		b, err := os.ReadFile(f)
@@ -76,11 +77,12 @@ func (r *registry) load() (map[string]RegEntry, map[int]bool) {
 			continue
 		}
 		pids[e.PID] = true
+		all[e.SessionID] = append(all[e.SessionID], e)
 		if old, ok := entries[e.SessionID]; !ok || e.UpdatedAt > old.UpdatedAt {
 			entries[e.SessionID] = e
 		}
 	}
-	r.entries, r.pids, r.at = entries, pids, time.Now()
+	r.entries, r.all, r.pids, r.at = entries, all, pids, time.Now()
 	return entries, pids
 }
 
@@ -88,6 +90,20 @@ func (r *registry) get(id string) (RegEntry, bool) {
 	entries, _ := r.load()
 	e, ok := entries[id]
 	return e, ok
+}
+
+// other returns an entry for the session from a process other than pid: a terminal that resumed a
+// session agentd hosts.
+func (r *registry) other(id string, pid int) (RegEntry, bool) {
+	r.load()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.all[id] {
+		if e.PID != pid {
+			return e, true
+		}
+	}
+	return RegEntry{}, false
 }
 
 // fresh reads a session's entry now, bypassing the cache: for decisions that a 500 ms old status
