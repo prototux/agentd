@@ -3,7 +3,8 @@
 //
 //	agentd serve [flags]                 serve the API (flags: agentd serve -h)
 //	agentd pair [flags]                  print the pairing URL (it contains the token)
-//	agentd claude|pi [args]              run the agent in a tmux session agentd can type into
+//	agentd claude|pi [args]              run the agent where agentd can type into it (tmux or a pty relay)
+//	agentd resume [id]                   go on here with a session started elsewhere (the phone)
 //	agentd hooks install|uninstall|status|relay
 //	agentd version
 package main
@@ -58,6 +59,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return hooksCmd(args[1:], os.Stdin, stdout, stderr)
 	case "claude", "pi":
 		return wrap(args[0], args[1:], stderr)
+	case "resume":
+		return resume(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintln(stdout, "agentd", version)
 		return 0
@@ -74,8 +77,11 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
   agentd serve [flags]   serve the even-terminal API (agentd serve -h for flags)
   agentd pair [flags]    print the pairing URL for the app (contains the token)
-  agentd claude [args]   run Claude Code in a tmux session the phone can type into
+  agentd claude [args]   run Claude Code so the phone can type into it as you
+                         (inside tmux: as is; else on a pty relay; AGENTD_WRAP=tmux: in a new tmux session)
   agentd pi [args]       the same for pi
+  agentd resume [id]     go on in this terminal with a session started on the phone
+                         (default: the latest Claude or pi session of this directory)
   agentd hooks install [--settings F] [--port N] [--wait D]
                          add agentd's hooks to Claude Code's settings (backup first)
   agentd hooks uninstall [--settings F]
@@ -150,15 +156,16 @@ func build(s config.Settings, log *slog.Logger) (*stack, error) {
 	broker.Policy, broker.Log = policy, log
 	stopQueue := &inject.StopQueue{}
 	tmux := &inject.Tmux{}
+	term := &inject.Term{}
 	receiver := &hooks.Receiver{Secret: secret, Broker: broker, Stop: stopQueue, Sink: h, Wait: s.HookWait, Log: log}
 	ca := claude.New(claude.Options{
 		Home: s.ClaudeHome, Bin: s.ClaudeBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
-		Sink: h, Broker: broker, Hooks: receiver, Stop: stopQueue, Tmux: tmux, Log: log,
+		Sink: h, Broker: broker, Hooks: receiver, Stop: stopQueue, Tmux: tmux, Term: term, Log: log,
 	})
 	pa := pi.New(pi.Options{
 		Dir: s.PiDir, Bin: s.PiBin, IdleTimeout: s.HostedIdle, ApprovalTimeout: s.ApprovalTimeout, DefaultCwd: s.Cwd,
 		Extension: s.PiExtension,
-		Sink:      h, Broker: broker, Tmux: tmux, Log: log,
+		Sink:      h, Broker: broker, Tmux: tmux, Term: term, Log: log,
 	})
 	if s.PiExtension != "" {
 		// Written again before each hosted pi starts, which refuses to start without it; this only

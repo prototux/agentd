@@ -521,3 +521,34 @@ becomes a `user_question` message). Every hosted Claude start (new, resume, fork
 `--append-system-prompt` with a fixed sentence (`internal/claude/host.go`'s `askUserQuestionPrompt`) asking it to
 call `AskUserQuestion` for choices and questions, plain text for everything else. Only Claude: the other
 providers' own UIs already turn their question mechanism into a phone card without this nudge.
+
+### One session on the phone and in the terminal (2026-11-27)
+
+Owner need: start a session on the workstation and go on from the phone (and back) without the phone's
+prompts arriving as "a message from another session", for Claude Code and pi, as seamless as possible.
+Cause: the owner runs `claude` in plain terminals, not tmux, so agentd's only route was Claude Code's inbox.
+The owner delegated the choice ("do as you recommend"). Chosen:
+- **pty relay** (`internal/ptyrelay`): `agentd claude|pi` outside tmux now runs the agent on a pty of its own
+  between the user's terminal and the agent (raw mode, window size, signals passed on) and serves a socket,
+  `$XDG_RUNTIME_DIR/agentd/term/<relay pid>.sock` (0700 directory, SO_PEERCRED same-uid check), with three
+  calls: `info` (pty, agent pid, the agent's arguments), `text` (typed, then Enter after a pause; several lines
+  as a bracketed paste, refused if the agent has not turned bracketed paste on, which the relay watches in the
+  output), `key` (Escape: interrupt). New drive `pty`, after `tmux` and before `inbox`; the same "no dialog
+  open" checks as tmux (`tmuxSafe`). Rejected: making tmux the default (changes how the owner's terminal
+  scrolls and behaves; kept as `AGENTD_WRAP=tmux`), TIOCSTI (disabled by default since Linux 6.2), a
+  dependency for the pty (`/dev/ptmx` + three ioctls is enough, Linux only like the release).
+- **Takeover** of hosted sessions: when another process has a session agentd hosts open (Claude: a second
+  registry entry, or `--resume/--session-id` in a claude command line; pi: `--session/--session-id` in the
+  arguments a relay started it with, since pi rewrites its command line to `pi`), the hosted process is asked
+  to end (stdin closed, once, `yield`) and the session is reported and driven as the terminal's. `IsHosted` is
+  false from then on, so the terminal's own hooks reach the phone. Checked lazily (listing, status, prompt,
+  interrupt), not by a timer: until then the hosted process sits idle and writes nothing.
+- **`agentd resume [id]`**: the one command for phone → terminal: asks the local agentd (loopback, token from
+  the config) for the latest Claude or pi session of the directory, or the one an id prefix names, refuses one
+  already open in a terminal (a fork), changes to its directory and runs `agentd claude --resume <id>` /
+  `agentd pi --session <id>`.
+- Verified on this VM (2026-11-27, Claude Code 2.1.280, pi 1.6.1, a test agentd on :3457): prompts through
+  `/api/prompt` typed into Claude Code and pi on the relay, one and two lines (one prompt, not two); a
+  phone-hosted session of each resumed with `agentd resume`, the hosted process ended, and a following
+  `/api/prompt` reached the terminal with the reply on `/api/events`. Not verified: a real terminal emulator
+  (the tests ran under `script`), resizing, Ctrl-Z, `claude -r`'s picker taking over.

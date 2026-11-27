@@ -8,7 +8,8 @@ sessions running in a terminal. Design: `docs/server-design.md`; observed protoc
 decisions: `docs/decisions.md`.
 
 Status: follows every session, hosts new and ended sessions (Claude Code headless stream-json, pi rpc), and
-delivers phone prompts to terminal sessions through tmux, Claude Code's inbox socket or the Stop hook. Permission
+delivers phone prompts to terminal sessions through tmux, agentd's own pty relay, Claude Code's inbox socket or the
+Stop hook. Permission
 requests and questions reach the phone from hosted sessions and, once the hooks are installed, from terminal
 sessions. Choices: `docs/decisions.md` ("agentd driving").
 
@@ -20,15 +21,31 @@ go build -o agentd ./cmd/agentd          # on the workstation: through ~/.cache/
 ./agentd hooks install                   # add agentd's hooks to ~/.claude/settings.json (backup first)
 ./agentd hooks status                    # installed? secret ok? agentd answering?
 ./agentd hooks uninstall                 # remove only agentd's hooks
-./agentd claude [args]                   # Claude Code in a tmux session the phone can type into
+./agentd claude [args]                   # Claude Code where the phone types into it as you (pty relay; in tmux: as is)
 ./agentd pi [args]                       # the same for pi
+./agentd resume [id]                     # go on here with a session started on the phone (default: latest here)
 go test ./internal/...                   # unit tests, fixtures in testdata/
 ```
 
-`POST /api/prompt` extensions: `model` (passed to a newly started process), `drive` (`tmux`, `inbox` or `stophook`
-for a terminal session), `fork:true`, `force:true` (resumes a session whose liveness is `unknown`; a session
+`POST /api/prompt` extensions: `model` (passed to a newly started process), `drive` (`tmux`, `pty`, `inbox` or
+`stophook` for a terminal session), `fork:true`, `force:true` (resumes a session whose liveness is `unknown`; a session
 live in a terminal is never hosted, force or not: 409 `session_live`). `/sessions` and `/status` report `liveness`, `drive` and
 `canApprove`.
+
+### One session, phone and terminal
+
+To move between the workstation and the phone without "message from another session", start agents through
+agentd (`alias claude='agentd claude' pi='agentd pi'` in the shell rc does it everywhere):
+
+- **Terminal → phone**: `agentd claude|pi` runs the agent on a pty relay in this terminal (inside tmux it runs
+  as is and the pane is used), so phone prompts are typed in as your own keys. A bare `claude` still works, but
+  Claude Code shows phone prompts from its inbox as another session's message.
+- **Phone → terminal**: `agentd resume` (the latest Claude or pi session of this directory, or `agentd resume
+  <id prefix>`) resumes the session here; agentd ends its hosted copy as soon as the terminal has it open, and
+  the phone goes on following and driving it. `claude --resume` (picker included) is noticed the same way
+  through Claude Code's registry; pi only through `agentd resume`/`agentd pi --session <id>`, since pi hides
+  its arguments.
+- `AGENTD_WRAP=tmux agentd claude` keeps the old behaviour (a new tmux session, attached).
 
 `GET /api/sessions` without `?provider=` merges the providers of `--session-providers` (comma list, default
 `claude,pi,codex,opencode,hermes`, where a provider not installed here is left out; env `AGENTD_SESSION_PROVIDERS`, in which every
