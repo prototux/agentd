@@ -127,21 +127,7 @@ func (t *Tmux) PaneFor(pid int) (Pane, bool) {
 
 // owns reports whether pid is in the foreground of the pane's terminal.
 func (t *Tmux) owns(proc procscan.Scanner, pid int, p Pane) bool {
-	term, ok := proc.Terminal(pid)
-	if !ok || term.TTY == 0 || term.PGroup != term.Foreground || p.TTY == "" {
-		return false
-	}
-	devOf := t.TTYDev
-	if devOf == nil {
-		devOf = statDev
-	}
-	dev, ok := devOf(p.TTY)
-	if !ok {
-		return false
-	}
-	aMaj, aMin := procscan.DevMajorMinor(term.TTY)
-	pMaj, pMin := procscan.DevMajorMinor(dev)
-	return aMaj == pMaj && aMin == pMin
+	return foreground(proc, pid, p.TTY, t.TTYDev)
 }
 
 func statDev(path string) (uint64, bool) {

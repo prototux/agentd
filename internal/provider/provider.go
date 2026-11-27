@@ -29,6 +29,7 @@ const (
 const (
 	DriveHosted   = "hosted"
 	DriveTmux     = "tmux"
+	DrivePTY      = "pty" // typed into the pty of agentd's relay ("agentd claude|pi" outside tmux)
 	DriveInbox    = "inbox"
 	DriveStopHook = "stophook"
 	DriveNone     = "none"
